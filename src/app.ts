@@ -1,0 +1,33 @@
+import express from "express";
+import type { Db } from "./db.ts";
+import { errorHandler, notFound } from "./errors.ts";
+import { rateLimit, type RateLimitOptions } from "./rateLimit.ts";
+import { adminRoutes } from "./routes/admin.ts";
+import { publicRoutes } from "./routes/public.ts";
+
+export type AppOptions = {
+  db: Db;
+  jwtSecret: string;
+  now?: () => Date;
+  rateLimit?: RateLimitOptions;
+  /** Number of proxies in front of the app, so req.ip is the client's address. */
+  trustProxy?: number;
+  log?: (err: unknown) => void;
+};
+
+export function createApp({ db, jwtSecret, now = () => new Date(), rateLimit: limits, trustProxy = 0, log }: AppOptions) {
+  const app = express();
+  app.disable("x-powered-by");
+  app.set("trust proxy", trustProxy);
+  app.use(express.json({ limit: "10kb" }));
+
+  app.get("/health", (_req, res) => {
+    res.json({ ok: true });
+  });
+  app.use(publicRoutes(db, now, rateLimit(limits ?? { windowMs: 60_000, max: 10 })));
+  app.use("/admin", adminRoutes(db, jwtSecret, now));
+
+  app.use(notFound);
+  app.use(errorHandler(log));
+  return app;
+}
