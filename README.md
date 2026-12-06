@@ -1,0 +1,139 @@
+# visit-booking-api
+
+> 건설사 **현장 방문 견적 예약 API** — Express 5 · TypeScript · PostgreSQL
+
+[![CI](https://github.com/xoxoworld/visit-booking-api/actions/workflows/ci.yml/badge.svg)](https://github.com/xoxoworld/visit-booking-api/actions/workflows/ci.yml)
+
+고객은 비어 있는 방문 시간을 골라 예약하고, 관리자는 예약 가능한 시간을 열고 예약 목록을 관리합니다.
+
+[jayeon-platform](https://github.com/xoxoworld/jayeon-platform)에서는 Supabase가 인증 · 권한 · API를 대신 처리해 줬습니다. 이 저장소는 그 부분을 **프레임워크 없이 직접** 구현해 보려고 만든 작은 백엔드입니다. 그래서 기능 수는 적게 두고, 예약 서비스에서 실제로 문제가 되는 상황을 막는 데 집중했습니다.
+
+## 막으려는 문제와 방법
+
+| 상황 | 방법 | 코드 · 테스트 |
+| --- | --- | --- |
+| **두 사람이 같은 시간을 동시에 예약** | 애플리케이션에서 "비어 있나?"를 먼저 조회하면, 조회와 저장 사이에 다른 요청이 끼어듭니다. 그래서 DB에 **부분 유니크 인덱스**(`slot_id` 당 `confirmed` 예약 1건)를 두고, 위반(`23505`)을 409로 바꿉니다. | [`001_init.sql`](migrations/001_init.sql) · "lets exactly one of many simultaneous requests win the slot" |
+| **네트워크가 끊겨 같은 예약 요청을 다시 보냄** | `Idempotency-Key` 헤더가 같으면 새로 만들지 않고 처음 응답을 그대로 돌려줍니다(`Idempotent-Replayed: true`). 같은 키로 **다른 내용**을 보내면 422로 거절합니다(요청 본문의 SHA-256 비교). | [`routes/public.ts`](src/routes/public.ts) |
+| **취소된 시간이 계속 막힘** | 유니크 인덱스가 `status = 'confirmed'`인 행에만 걸려 있어서, 취소하면 같은 시간을 다시 예약할 수 있습니다. 취소는 여러 번 호출해도 결과가 같습니다. | [`routes/admin.ts`](src/routes/admin.ts) |
+| **관리자 로그인으로 이메일 존재 여부를 알아냄** | 없는 이메일과 틀린 비밀번호에 같은 응답을 주고, 없는 이메일일 때도 bcrypt 비교를 한 번 해서 응답 시간 차이를 줄였습니다. | [`auth.ts`](src/auth.ts) |
+| **예약 요청 남용** | IP별 고정 윈도 요청 제한(기본 1분 10회, 429 + `Retry-After`). 메모리 저장이라 인스턴스가 여러 대면 Redis 같은 공용 저장소가 필요합니다. | [`rateLimit.ts`](src/rateLimit.ts) |
+| **에러 응답으로 내부 정보 노출** | 모든 에러를 `{ error: { code, message, details? } }` 한 형식으로 내보내고, 예상하지 못한 에러는 로그에만 남기고 클라이언트에는 일반 메시지만 줍니다. | [`errors.ts`](src/errors.ts) |
+| **관리자 목록이 데이터가 많아지면 느려짐** | `OFFSET` 대신 마지막 `id`를 커서로 쓰는 **키셋 페이지네이션**과 `(status, id desc)` 인덱스. | [`routes/admin.ts`](src/routes/admin.ts) |
+
+## API
+
+| 메서드 | 경로 | 설명 | 인증 |
+| --- | --- | --- | --- |
+| `GET` | `/slots?from&to` | 예약 가능 여부를 포함한 앞으로의 방문 시간 (기본 14일, 최대 62일) | – |
+| `POST` | `/bookings` | 예약. `Idempotency-Key` 헤더 권장 | – |
+| `POST` | `/admin/login` | 관리자 토큰 발급 (JWT HS256, 8시간) | – |
+| `POST` | `/admin/slots` | 방문 시간 일괄 등록 (이미 있는 시작 시각은 건너뜀) | Bearer |
+| `GET` | `/admin/bookings?status&limit&cursor` | 예약 목록, 최신순 | Bearer |
+| `POST` | `/admin/bookings/:id/cancel` | 예약 취소 | Bearer |
+| `GET` | `/health` | 상태 확인 | – |
+
+<details>
+<summary>요청 · 응답 예시</summary>
+
+```http
+POST /bookings
+Content-Type: application/json
+Idempotency-Key: 7f9c2a40-...
+
+{ "slotId": 12, "customerName": "홍길동", "phone": "010-1234-5678", "address": "경기도 화성시 ...", "memo": "창고 지붕 누수" }
+```
+
+```json
+201 Created
+{ "id": 1, "slotId": 12, "customerName": "홍길동", "phone": "010-1234-5678", "address": "경기도 화성시 ...",
+  "memo": "창고 지붕 누수", "status": "confirmed", "createdAt": "2026-12-07T01:00:00.000Z", "cancelledAt": null }
+```
+
+```json
+409 Conflict
+{ "error": { "code": "SLOT_TAKEN", "message": "이미 예약된 시간입니다." } }
+```
+
+| 코드 | 상태 | 의미 |
+| --- | --- | --- |
+| `VALIDATION_FAILED` | 400 | 요청 값 오류. `details`에 필드별 사유 |
+| `INVALID_JSON` · `INVALID_CURSOR` | 400 | 본문 JSON · 커서 형식 오류 |
+| `UNAUTHORIZED` · `INVALID_CREDENTIALS` | 401 | 토큰 없음/만료 · 로그인 실패 |
+| `SLOT_NOT_FOUND` · `BOOKING_NOT_FOUND` · `NOT_FOUND` | 404 | 없는 시간 · 예약 · 경로 |
+| `SLOT_TAKEN` | 409 | 이미 예약된 시간 |
+| `SLOT_IN_PAST` · `IDEMPOTENCY_KEY_REUSED` | 422 | 지난 시간 · 같은 키에 다른 요청 |
+| `TOO_MANY_REQUESTS` | 429 | 요청 제한 초과 |
+
+</details>
+
+## 데이터 모델
+
+```mermaid
+erDiagram
+  slots ||--o{ bookings : "slot_id"
+  slots {
+    int id PK
+    timestamptz starts_at UK
+    timestamptz ends_at "check > starts_at"
+  }
+  bookings {
+    int id PK
+    int slot_id FK
+    text customer_name
+    text phone
+    text address
+    text memo
+    text status "confirmed | cancelled"
+    text idempotency_key UK
+    text request_hash
+    timestamptz created_at
+    timestamptz cancelled_at
+  }
+  admins {
+    int id PK
+    text email UK
+    text password_hash "bcrypt"
+  }
+```
+
+마이그레이션은 [`migrations/`](migrations)의 SQL 파일을 이름순으로 한 번씩, 트랜잭션 안에서 적용합니다(`schema_migrations`에 기록). ORM 없이 SQL을 직접 썼습니다.
+
+## 기술 스택
+
+| 영역 | 사용 |
+| --- | --- |
+| 서버 | Node.js 24, Express 5 (async 에러 자동 전달), TypeScript (strict) |
+| DB | PostgreSQL (`pg`), 로컬 · 테스트는 [PGlite](https://pglite.dev) (WASM으로 프로세스 안에서 도는 실제 Postgres) |
+| 검증 · 인증 | Zod 4, jose (JWT), bcryptjs |
+| 테스트 | Vitest + Supertest — HTTP 요청부터 DB까지 실제로 거치는 테스트 20개 |
+| CI | GitHub Actions — 같은 테스트를 PGlite와 **PostgreSQL 17 서버**에서 각각 실행 |
+
+## 로컬 실행
+
+Docker나 별도 DB 설치 없이 실행됩니다. `DATABASE_URL`이 비어 있으면 `./.data`에 PGlite 데이터베이스를 만듭니다.
+
+```bash
+npm install
+cp .env.example .env            # JWT_SECRET에 32자 이상 임의 문자열 입력
+ADMIN_PASSWORD='12자 이상 비밀번호' npm run create-admin -- admin@example.com
+npm run seed-slots              # 앞으로 14일 평일 10 · 13 · 15시(KST) 방문 시간 생성
+npm run dev                     # http://localhost:3000
+```
+
+| 명령 | 내용 |
+| --- | --- |
+| `npm test` | 전체 테스트 (PGlite). `TEST_DATABASE_URL`을 주면 실제 Postgres에서 실행 |
+| `npm run typecheck` · `npm run build` | 타입 검사 · `dist/` 빌드 |
+
+## 테스트가 진짜 실패를 잡는지 확인한 방법
+
+테스트를 다 통과시킨 뒤, 핵심 방어 코드를 일부러 지우고 다시 돌려 봤습니다.
+
+- 부분 유니크 인덱스를 지우면 → "중복 예약 409", "동시 요청 10개 중 1개만 성공" 테스트가 실패
+- 멱등성 키의 요청 비교를 끄면 → "같은 키에 다른 요청 거절" 테스트가 실패
+
+## 일부러 하지 않은 것
+
+- **고객 본인 예약 조회 · 취소**: 고객 인증(문자 인증 등)이 필요해 범위 밖으로 뒀습니다.
+- **분산 환경 요청 제한**: 단일 인스턴스 기준입니다. 여러 대로 늘리면 공용 저장소로 바꿔야 합니다.
+- **알림(문자 · 메일)**: 예약 확정 알림은 다음 단계 후보입니다.
