@@ -1,0 +1,35 @@
+name: Demo
+
+on:
+  schedule:
+    - cron: "0 19 * * *"           # 04:00 KST: reset bookings, refill 14 days of slots
+    - cron: "*/10 23,0-12 * * *"   # 08:00–21:50 KST: keep the free Render instance awake
+  workflow_dispatch:                # manual: reset now
+
+concurrency:
+  group: demo
+  cancel-in-progress: false
+
+jobs:
+  reset:
+    if: github.event_name == 'workflow_dispatch' || github.event.schedule == '0 19 * * *'
+    runs-on: ubuntu-latest
+    env:
+      DATABASE_URL: ${{ secrets.DATABASE_URL }}
+      # The reset script never signs tokens, but loadConfig requires 32+ characters.
+      JWT_SECRET: not-used-by-reset-demo-placeholder-32+
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run reset-demo
+
+  keep-alive:
+    if: github.event.schedule == '*/10 23,0-12 * * *'
+    runs-on: ubuntu-latest
+    steps:
+      # A cold start takes about a minute; --max-time leaves room for it.
+      - run: curl -fsS --max-time 90 https://visit-booking-api-dwxh.onrender.com/health
