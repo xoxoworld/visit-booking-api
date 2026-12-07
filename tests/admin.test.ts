@@ -83,3 +83,23 @@ describe("POST /admin/bookings/:id/cancel", () => {
     await t.api().post("/admin/bookings/999999/cancel").auth(token, { type: "bearer" }).expect(404);
   });
 });
+
+describe("GET /admin/request-info", () => {
+  it("shows an admin how the proxy chain reaches the app (to set TRUST_PROXY)", async () => {
+    const token = await t.token();
+    const res = await t
+      .api()
+      .get("/admin/request-info")
+      .auth(token, { type: "bearer" })
+      .set("X-Forwarded-For", "203.0.113.7, 198.51.100.2")
+      .expect(200);
+    expect(res.body).toMatchObject({ trustProxy: 0, xForwardedFor: "203.0.113.7, 198.51.100.2" });
+    expect(typeof res.body.ip).toBe("string");
+    expect(res.body).toHaveProperty("remoteAddress");
+    expect(res.body).toHaveProperty("cfConnectingIp", null);
+  });
+
+  it("is admin-only", async () => {
+    await t.api().get("/admin/request-info").expect(401);
+  });
+});
