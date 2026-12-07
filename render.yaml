@@ -1,0 +1,26 @@
+# Render Blueprint: Dashboard → New → Blueprint → this repo.
+# The database is Neon (Render's free Postgres expires after 30 days).
+services:
+  - type: web
+    name: visit-booking-api
+    runtime: node
+    plan: free
+    region: singapore # closest Render region to Korea; put the Neon project in Singapore too
+    buildCommand: npm ci && npm run build
+    startCommand: npm start # applies pending migrations, then listens on $PORT
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_VERSION
+        value: "24"
+      # Neon connection string (pooled, with sslmode=require). Asked for on creation.
+      - key: DATABASE_URL
+        sync: false
+      # Generated once: base64 256-bit value (44 characters).
+      - key: JWT_SECRET
+        generateValue: true
+      # Sites allowed to call the public routes from a browser, comma-separated exact origins.
+      - key: CORS_ORIGINS
+        sync: false
+      # Render's load balancer sits in front of the app, so req.ip comes from X-Forwarded-For.
+      - key: TRUST_PROXY
+        value: "1"

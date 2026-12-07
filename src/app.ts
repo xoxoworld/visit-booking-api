@@ -1,4 +1,5 @@
 import express from "express";
+import { cors } from "./cors.ts";
 import type { Db } from "./db.ts";
 import { errorHandler, notFound } from "./errors.ts";
 import { rateLimit, type RateLimitOptions } from "./rateLimit.ts";
@@ -12,13 +13,24 @@ export type AppOptions = {
   rateLimit?: RateLimitOptions;
   /** Number of proxies in front of the app, so req.ip is the client's address. */
   trustProxy?: number;
+  /** Sites whose browsers may call the public routes (exact origins). */
+  corsOrigins?: readonly string[];
   log?: (err: unknown) => void;
 };
 
-export function createApp({ db, jwtSecret, now = () => new Date(), rateLimit: limits, trustProxy = 0, log }: AppOptions) {
+export function createApp({
+  db,
+  jwtSecret,
+  now = () => new Date(),
+  rateLimit: limits,
+  trustProxy = 0,
+  corsOrigins = [],
+  log,
+}: AppOptions) {
   const app = express();
   app.disable("x-powered-by");
   app.set("trust proxy", trustProxy);
+  app.use(cors(corsOrigins));
   app.use(express.json({ limit: "10kb" }));
 
   app.get("/health", (_req, res) => {
