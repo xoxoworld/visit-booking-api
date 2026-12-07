@@ -6,7 +6,8 @@ const config = loadConfig();
 const db = await openDb(config.databaseUrl, config.dataDir);
 await migrate(db);
 
-const server = createApp({ db, jwtSecret: config.jwtSecret, trustProxy: config.trustProxy }).listen(config.port, () => {
+const { jwtSecret, trustProxy, corsOrigins } = config;
+const server = createApp({ db, jwtSecret, trustProxy, corsOrigins }).listen(config.port, () => {
   console.log(`visit-booking-api on http://localhost:${config.port} (${config.databaseUrl ? "postgres" : "pglite"})`);
 });
 
