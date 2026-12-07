@@ -14,7 +14,8 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "create-admin": "tsx scripts/create-admin.ts",
-    "seed-slots": "tsx scripts/seed-slots.ts"
+    "seed-slots": "tsx scripts/seed-slots.ts",
+    "reset-demo": "tsx scripts/reset-demo.ts"
   },
   "dependencies": {
     "@electric-sql/pglite": "^0.6.1",
