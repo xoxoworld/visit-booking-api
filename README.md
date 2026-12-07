@@ -136,6 +136,19 @@ npm run dev                     # http://localhost:3000
 - 관리자 계정과 방문 시간은 로컬에서 `DATABASE_URL`을 Neon으로 두고 `create-admin` · `seed-slots`를 실행해 만듭니다.
 - 무료 인스턴스는 15분 동안 요청이 없으면 잠들고, 다음 요청에서 깨어나는 데 1분 정도 걸립니다.
 
+### 공개 데모 운영 ([`demo.yml`](.github/workflows/demo.yml))
+
+[jayeon-platform](https://github.com/xoxoworld/jayeon-platform)의 방문 예약 화면은 누구나 예약할 수 있는 데모라, GitHub Actions로 관리합니다.
+
+| 언제 | 무엇을 |
+| --- | --- |
+| 매일 04:00 KST | `npm run reset-demo` — 예약을 모두 지우고 지난 시간을 정리한 뒤, 오늘부터 14일치 방문 시간을 채움. SQL 한 문장(데이터 변경 CTE)이라 중간에 실패해도 반쯤 지워진 상태가 남지 않음 |
+| 08:00–21:50 KST, 10분마다 | `/health` 호출로 서버를 깨워 둠 (낮 시간 콜드 스타트 방지) |
+| 수동 | Actions 탭 → Demo → Run workflow (초기화) |
+
+- 저장소 비밀값: `DATABASE_URL`(Neon).
+- GitHub 예약 실행은 몇 분씩 늦을 수 있고, **저장소에 60일 동안 활동이 없으면 꺼집니다**. 꺼지면 Actions 탭에서 다시 켭니다.
+
 <details>
 <summary><b>트러블슈팅: 배포하니 요청 제한이 전혀 안 걸림</b></summary>
 
