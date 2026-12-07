@@ -18,6 +18,7 @@
 | **관리자 로그인으로 이메일 존재 여부를 알아냄** | 없는 이메일과 틀린 비밀번호에 같은 응답을 주고, 없는 이메일일 때도 bcrypt 비교를 한 번 해서 응답 시간 차이를 줄였습니다. | [`auth.ts`](src/auth.ts) |
 | **예약 요청 남용** | IP별 고정 윈도 요청 제한(기본 1분 10회, 429 + `Retry-After`). 메모리 저장이라 인스턴스가 여러 대면 Redis 같은 공용 저장소가 필요합니다. | [`rateLimit.ts`](src/rateLimit.ts) |
 | **에러 응답으로 내부 정보 노출** | 모든 에러를 `{ error: { code, message, details? } }` 한 형식으로 내보내고, 예상하지 못한 에러는 로그에만 남기고 클라이언트에는 일반 메시지만 줍니다. | [`errors.ts`](src/errors.ts) |
+| **다른 사이트가 브라우저로 예약 API를 호출** | `CORS_ORIGINS`에 적은 사이트에만 CORS 헤더를 줍니다(와일드카드 금지, 형식이 틀리면 서버가 시작하지 않음). `Authorization`은 허용 헤더에서 빼서, 관리자 API는 브라우저에서 다른 사이트를 거쳐 호출할 수 없습니다. | [`cors.ts`](src/cors.ts) |
 | **관리자 목록이 데이터가 많아지면 느려짐** | `OFFSET` 대신 마지막 `id`를 커서로 쓰는 **키셋 페이지네이션**과 `(status, id desc)` 인덱스. | [`routes/admin.ts`](src/routes/admin.ts) |
 
 ## API
@@ -105,7 +106,7 @@ erDiagram
 | 서버 | Node.js 24, Express 5 (async 에러 자동 전달), TypeScript (strict) |
 | DB | PostgreSQL (`pg`), 로컬 · 테스트는 [PGlite](https://pglite.dev) (WASM으로 프로세스 안에서 도는 실제 Postgres) |
 | 검증 · 인증 | Zod 4, jose (JWT), bcryptjs |
-| 테스트 | Vitest + Supertest — HTTP 요청부터 DB까지 실제로 거치는 테스트 20개 |
+| 테스트 | Vitest + Supertest — HTTP 요청부터 DB까지 실제로 거치는 테스트 27개 |
 | CI | GitHub Actions — 같은 테스트를 PGlite와 **PostgreSQL 17 서버**에서 각각 실행 |
 
 ## 로컬 실행
@@ -124,6 +125,16 @@ npm run dev                     # http://localhost:3000
 | --- | --- |
 | `npm test` | 전체 테스트 (PGlite). `TEST_DATABASE_URL`을 주면 실제 Postgres에서 실행 |
 | `npm run typecheck` · `npm run build` | 타입 검사 · `dist/` 빌드 |
+
+## 배포
+
+[Render](https://render.com)(API 서버, 싱가포르) + [Neon](https://neon.tech)(PostgreSQL, 싱가포르). 설정은 [`render.yaml`](render.yaml)에 있습니다.
+
+- Render 무료 Postgres는 30일 후 삭제되므로 DB는 Neon에 둡니다.
+- 마이그레이션은 서버가 시작할 때 적용됩니다(`npm start`).
+- 환경변수: `DATABASE_URL`(Neon 연결 문자열), `CORS_ORIGINS`(예약 화면이 있는 사이트), `JWT_SECRET`(Render가 생성), `TRUST_PROXY=1`(Render 로드 밸런서 뒤에서 요청 제한이 실제 클라이언트 IP를 보도록).
+- 관리자 계정과 방문 시간은 로컬에서 `DATABASE_URL`을 Neon으로 두고 `create-admin` · `seed-slots`를 실행해 만듭니다.
+- 무료 인스턴스는 15분 동안 요청이 없으면 잠들고, 다음 요청에서 깨어나는 데 1분 정도 걸립니다.
 
 ## 테스트가 진짜 실패를 잡는지 확인한 방법
 
