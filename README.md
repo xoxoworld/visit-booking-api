@@ -106,7 +106,7 @@ erDiagram
 | 서버 | Node.js 24, Express 5 (async 에러 자동 전달), TypeScript (strict) |
 | DB | PostgreSQL (`pg`), 로컬 · 테스트는 [PGlite](https://pglite.dev) (WASM으로 프로세스 안에서 도는 실제 Postgres) |
 | 검증 · 인증 | Zod 4, jose (JWT), bcryptjs |
-| 테스트 | Vitest + Supertest — HTTP 요청부터 DB까지 실제로 거치는 테스트 27개 |
+| 테스트 | Vitest + Supertest — HTTP 요청부터 DB까지 실제로 거치는 테스트 33개 |
 | CI | GitHub Actions — 같은 테스트를 PGlite와 **PostgreSQL 17 서버**에서 각각 실행 |
 
 ## 로컬 실행
@@ -132,9 +132,25 @@ npm run dev                     # http://localhost:3000
 
 - Render 무료 Postgres는 30일 후 삭제되므로 DB는 Neon에 둡니다.
 - 마이그레이션은 서버가 시작할 때 적용됩니다(`npm start`).
-- 환경변수: `DATABASE_URL`(Neon 연결 문자열), `CORS_ORIGINS`(예약 화면이 있는 사이트), `JWT_SECRET`(Render가 생성), `TRUST_PROXY=1`(Render 로드 밸런서 뒤에서 요청 제한이 실제 클라이언트 IP를 보도록).
+- 환경변수: `DATABASE_URL`(Neon 연결 문자열), `CORS_ORIGINS`(예약 화면이 있는 사이트), `JWT_SECRET`(Render가 생성), `TRUST_PROXY=3`(요청 제한이 실제 클라이언트 IP를 보도록. 아래 트러블슈팅 참고).
 - 관리자 계정과 방문 시간은 로컬에서 `DATABASE_URL`을 Neon으로 두고 `create-admin` · `seed-slots`를 실행해 만듭니다.
 - 무료 인스턴스는 15분 동안 요청이 없으면 잠들고, 다음 요청에서 깨어나는 데 1분 정도 걸립니다.
+
+<details>
+<summary><b>트러블슈팅: 배포하니 요청 제한이 전혀 안 걸림</b></summary>
+
+로컬 테스트는 통과했는데, Render에 올린 뒤 같은 IP에서 1분에 11번 보내도 429가 나오지 않았습니다. 프록시가 하나라고 보고 `TRUST_PROXY=1`로 뒀는데, 그러면 `req.ip`가 클라이언트가 아니라 **요청마다 바뀌는 Render 내부 주소(10.x)**가 되어 매번 새 사람으로 셌습니다.
+
+짐작으로 숫자를 바꾸면 모든 사용자가 한 IP로 묶이거나(서로를 막음), 위조한 `X-Forwarded-For`로 제한을 피할 수 있게 됩니다. 그래서 관리자 전용 `GET /admin/request-info`를 추가해 실제로 들어오는 값을 확인했습니다.
+
+```
+socket: ::1 (Render 로컬 프록시)
+X-Forwarded-For: <클라이언트>, <Cloudflare, 요청마다 다름>, <Render 10.x>
+위조 시:        9.9.9.9,<클라이언트>, <Cloudflare>, <Render 10.x>   ← 왼쪽에 붙기만 함
+```
+
+→ 앞단 프록시가 3개이므로 `TRUST_PROXY=3`. 위조 값은 신뢰 범위 밖이라 무시됩니다. 이 체인을 [`tests/proxy.test.ts`](tests/proxy.test.ts)에 그대로 옮겨 "프록시 주소가 바뀌어도 같은 사람", "위조로 우회 불가", "다른 사람은 따로 셈"을 고정했습니다.
+</details>
 
 ## 테스트가 진짜 실패를 잡는지 확인한 방법
 
