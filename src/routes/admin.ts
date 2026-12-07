@@ -47,6 +47,22 @@ export function adminRoutes(db: Db, jwtSecret: string, now: () => Date) {
 
   router.use(requireAdmin(jwtSecret));
 
+  // What the proxies in front of the app send, so TRUST_PROXY can be set from evidence:
+  // the rate limiter keys on req.ip, which must be the client's address, not a proxy's.
+  router.get("/request-info", (req, res) => {
+    const header = (name: string) => req.get(name) ?? null;
+    res.json({
+      ip: req.ip,
+      ips: req.ips,
+      trustProxy: req.app.get("trust proxy"),
+      remoteAddress: req.socket.remoteAddress ?? null,
+      xForwardedFor: header("x-forwarded-for"),
+      cfConnectingIp: header("cf-connecting-ip"),
+      trueClientIp: header("true-client-ip"),
+      xRealIp: header("x-real-ip"),
+    });
+  });
+
   router.post("/slots", async (req, res) => {
     const { slots } = parse(slotsBody, req.body);
     const { rows } = await db.query(
