@@ -21,6 +21,7 @@ services:
       # Sites allowed to call the public routes from a browser, comma-separated exact origins.
       - key: CORS_ORIGINS
         sync: false
-      # Render's load balancer sits in front of the app, so req.ip comes from X-Forwarded-For.
+      # Three proxies sit in front of the app: Cloudflare, Render (10.x) and a local proxy (::1).
+      # Measured with GET /admin/request-info; see tests/proxy.test.ts. Re-check if the limit stops working.
       - key: TRUST_PROXY
-        value: "1"
+        value: "3"
