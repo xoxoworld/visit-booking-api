@@ -88,6 +88,16 @@ describe("resendSender", () => {
     expect(result).toEqual({ ok: false, retry: false, error: "422 validation_error" });
   });
 
+  it("reports an unparsable 200 as BAD_RESPONSE", async () => {
+    const fetch = (async () => new Response("not json", { status: 200 })) as typeof globalThis.fetch;
+    expect(await resendSender({ ...opts, fetch })(base)).toEqual({ ok: false, retry: true, error: "BAD_RESPONSE" });
+  });
+
+  it("reports a 200 without a string id as BAD_RESPONSE", async () => {
+    const fetch = (async () => json(200, { ok: true })) as typeof globalThis.fetch;
+    expect(await resendSender({ ...opts, fetch })(base)).toEqual({ ok: false, retry: true, error: "BAD_RESPONSE" });
+  });
+
   it("retries on network errors", async () => {
     const fetch = (async () => {
       throw new TypeError("fetch failed");

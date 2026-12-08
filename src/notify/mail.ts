@@ -4,7 +4,7 @@ const WEEKDAYS = ["일", "월", "화", "수", "목", "금", "토"];
 const ADMIN_URL = "https://jayeon-platform.vercel.app/admin/visits";
 const RESEND_URL = "https://api.resend.com/emails";
 const DEFAULT_TIMEOUT_MS = 10_000;
-/** Statuses worth retrying: idempotency-key conflict (request still in flight), rate limit, and server errors. */
+/** Non-5xx statuses worth retrying: idempotency-key conflict (request still in flight) and rate limit. 5xx is checked separately. */
 const RETRY_STATUSES = new Set([409, 429]);
 
 export type NotificationBooking = {
@@ -58,7 +58,7 @@ async function errorName(res: Response): Promise<string> {
   try {
     const body: unknown = await res.json();
     const name = (body as { name?: unknown } | null)?.name;
-    if (typeof name === "string" && name) return name;
+    if (typeof name === "string" && name) return name.slice(0, 64);
   } catch {
     // not JSON
   }
@@ -89,8 +89,12 @@ export function resendSender(opts: {
         signal,
       });
       if (res.ok) {
-        const body = (await res.json()) as { id: string };
-        return { ok: true, id: body.id };
+        const id = await res.json().then(
+          (body: unknown) => (body as { id?: unknown } | null)?.id,
+          () => undefined,
+        );
+        if (typeof id !== "string" || !id) return { ok: false, retry: true, error: "BAD_RESPONSE" };
+        return { ok: true, id };
       }
       const error = `${res.status} ${await errorName(res)}`.trim();
       return { ok: false, retry: res.status >= 500 || RETRY_STATUSES.has(res.status), error };
