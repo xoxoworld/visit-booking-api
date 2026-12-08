@@ -34,6 +34,7 @@ export function createApp({
   trustProxy = 0,
   corsOrigins = [],
   notifier,
+  notify,
   log,
 }: AppOptions) {
   const app = express();
@@ -46,7 +47,7 @@ export function createApp({
     res.json({ ok: true });
   });
   app.use(publicRoutes(db, now, rateLimit(limits ?? { windowMs: 60_000, max: 10 }), notifier));
-  app.use("/admin", adminRoutes(db, jwtSecret, now, supabase));
+  app.use("/admin", adminRoutes(db, jwtSecret, now, supabase, notify));
 
   app.use(notFound);
   app.use(errorHandler(log));

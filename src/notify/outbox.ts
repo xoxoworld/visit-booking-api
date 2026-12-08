@@ -67,7 +67,7 @@ const USED_TODAY_SQL = `
            and n.locked_until - interval '2 minutes' < $2::timestamptz))`;
 
 /** [start, end) of the KST calendar day containing `now`, as UTC instants. */
-function kstDay(now: Date): [Date, Date] {
+export function kstDay(now: Date): [Date, Date] {
   const start = Math.floor((now.getTime() + KST_OFFSET) / DAY) * DAY - KST_OFFSET;
   return [new Date(start), new Date(start + DAY)];
 }
