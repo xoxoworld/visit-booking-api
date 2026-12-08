@@ -22,24 +22,67 @@ export function demoSlots(now: Date): { startsAt: string; endsAt: string }[] {
   return slots;
 }
 
+/** Sample bookings the daily reset recreates so the admin screen is never empty. `dayIndex`: which demo day (0 = first day of demoSlots), at its first (10:00 KST) time. */
+export const SEED_BOOKINGS: readonly {
+  customerName: string;
+  phone: string;
+  address: string;
+  memo: string | null;
+  dayIndex: number;
+  cancelled?: boolean;
+}[] = [
+  { customerName: "김민수", phone: "010-0000-0001", address: "경기도 화성시 동탄대로 100", memo: "창고 지붕 누수", dayIndex: 0 },
+  { customerName: "이서연", phone: "010-0000-0002", address: "경기도 평택시 중앙로 25", memo: null, dayIndex: 1 },
+  { customerName: "박준호", phone: "010-0000-0003", address: "충청남도 천안시 서북구 공원로 8", memo: "외벽 균열 확인 요청", dayIndex: 2 },
+  { customerName: "최지은", phone: "010-0000-0004", address: "경기도 안성시 시청길 3", memo: "공장 증축 견적", dayIndex: 3 },
+  { customerName: "정우진", phone: "010-0000-0005", address: "경기도 오산시 오산로 77", memo: "일정이 바뀌어 취소", dayIndex: 4, cancelled: true },
+];
+
+/** Start time of the first demo slot (10:00 KST) of the `dayIndex`-th demo day. */
+function seedStart(slots: { startsAt: string }[], dayIndex: number) {
+  const days = new Map<string, string>();
+  for (const { startsAt } of slots) {
+    const kstDay = new Date(new Date(startsAt).getTime() + KST_OFFSET).toISOString().slice(0, 10);
+    if (!days.has(kstDay)) days.set(kstDay, startsAt);
+  }
+  return [...days.values()][dayIndex];
+}
+
 /**
- * Daily demo reset: deletes every booking and past slot, then adds demoSlots.
- * One statement (data-modifying CTEs), so it is atomic even over a pool where
- * consecutive queries may use different connections.
+ * Daily demo reset: deletes every booking, every past slot and every slot demo visitors added,
+ * refills demoSlots, then recreates the seed bookings (one per slot, one of them cancelled).
+ * Three statements, because sibling CTEs share one snapshot: an insert in the same statement as the
+ * delete would see a demo slot at a demo time as a conflict, skip it, and lose it when the delete runs.
+ * Each statement is atomic, and a failure between them is fixed by running the reset again.
  */
 export async function resetDemo(db: Db, now: Date) {
-  const { rows } = await db.query<{ deletedBookings: number; deletedSlots: number; addedSlots: number }>(
+  const slots = demoSlots(now);
+  const { rows: deleted } = await db.query<{ deletedBookings: number; deletedSlots: number }>(
     `with b as (delete from bookings returning 1),
-          s as (delete from slots where starts_at <= $1 returning 1),
-          i as (insert into slots (starts_at, ends_at)
+          s as (delete from slots where starts_at <= $1 or source = 'demo' returning 1)
+     select (select count(*) from b)::int as "deletedBookings",
+            (select count(*) from s)::int as "deletedSlots"`,
+    [now.toISOString()],
+  );
+  const { rows: added } = await db.query<{ addedSlots: number }>(
+    `with i as (insert into slots (starts_at, ends_at)
                 select (x->>'startsAt')::timestamptz, (x->>'endsAt')::timestamptz
-                  from jsonb_array_elements($2::jsonb) x
+                  from jsonb_array_elements($1::jsonb) x
                 on conflict (starts_at) do nothing
                 returning 1)
-     select (select count(*) from b)::int as "deletedBookings",
-            (select count(*) from s)::int as "deletedSlots",
-            (select count(*) from i)::int as "addedSlots"`,
-    [now.toISOString(), JSON.stringify(demoSlots(now))],
+     select count(*)::int as "addedSlots" from i`,
+    [JSON.stringify(slots)],
   );
-  return rows[0]!;
+  const seeds = SEED_BOOKINGS.map((b) => ({ ...b, startsAt: seedStart(slots, b.dayIndex), cancelled: b.cancelled ?? false }));
+  const seeded = await db.query(
+    `insert into bookings (slot_id, customer_name, phone, address, memo, status, source, cancelled_at)
+     select s.id, x->>'customerName', x->>'phone', x->>'address', x->>'memo',
+            case when (x->>'cancelled')::boolean then 'cancelled' else 'confirmed' end, 'seed',
+            case when (x->>'cancelled')::boolean then $2::timestamptz end
+       from jsonb_array_elements($1::jsonb) x
+       join slots s on s.starts_at = (x->>'startsAt')::timestamptz
+     returning id`,
+    [JSON.stringify(seeds), now.toISOString()],
+  );
+  return { ...deleted[0]!, ...added[0]!, seedBookings: seeded.rows.length };
 }

@@ -28,7 +28,9 @@
 | `GET` | `/slots?from&to` | 예약 가능 여부를 포함한 앞으로의 방문 시간 (기본 14일, 최대 62일) | – |
 | `POST` | `/bookings` | 예약. `Idempotency-Key` 헤더 권장 | – |
 | `POST` | `/admin/login` | 관리자 토큰 발급 (JWT HS256, 8시간) | – |
-| `POST` | `/admin/slots` | 방문 시간 일괄 등록 (이미 있는 시작 시각은 건너뜀) | Bearer |
+| `GET` | `/admin/slots?from&to` | 방문 시간 목록과 예약 여부 (기본 14일, 최대 62일) | Bearer |
+| `POST` | `/admin/slots` | 방문 시간 일괄 등록 (이미 있는 시작 시각은 건너뜀, 지난 시간은 422) | Bearer |
+| `DELETE` | `/admin/slots/:id` | 방문 시간 삭제 (예약 기록이 있으면 409) | Bearer |
 | `GET` | `/admin/bookings?status&limit&cursor` | 예약 목록, 최신순 | Bearer |
 | `POST` | `/admin/bookings/:id/cancel` | 예약 취소 | Bearer |
 | `GET` | `/health` | 상태 확인 | – |
@@ -60,12 +62,29 @@ Idempotency-Key: 7f9c2a40-...
 | `VALIDATION_FAILED` | 400 | 요청 값 오류. `details`에 필드별 사유 |
 | `INVALID_JSON` · `INVALID_CURSOR` | 400 | 본문 JSON · 커서 형식 오류 |
 | `UNAUTHORIZED` · `INVALID_CREDENTIALS` | 401 | 토큰 없음/만료 · 로그인 실패 |
+| `FORBIDDEN` | 403 | 유효한 Supabase 토큰이지만 `app_role`이 없음 |
 | `SLOT_NOT_FOUND` · `BOOKING_NOT_FOUND` · `NOT_FOUND` | 404 | 없는 시간 · 예약 · 경로 |
-| `SLOT_TAKEN` | 409 | 이미 예약된 시간 |
+| `SLOT_TAKEN` · `SLOT_HAS_BOOKING` | 409 | 이미 예약된 시간 · 예약 기록이 있어 삭제할 수 없는 시간 |
 | `SLOT_IN_PAST` · `IDEMPOTENCY_KEY_REUSED` | 422 | 지난 시간 · 같은 키에 다른 요청 |
-| `TOO_MANY_REQUESTS` | 429 | 요청 제한 초과 |
+| `TOO_MANY_REQUESTS` · `DEMO_QUOTA` | 429 | 요청 제한 초과 · 데모 계정의 시간 추가 한도(20개) 초과 |
 
 </details>
+
+## 관리자 인증과 역할
+
+관리자 API(`/admin/*`)는 **두 가지 토큰**을 받습니다.
+
+| 토큰 | 서명 | 확인 방법 | 역할 |
+| --- | --- | --- | --- |
+| 자체 로그인 (`POST /admin/login`) | HS256, 8시간 | `JWT_SECRET`으로 검증 | 항상 `owner` |
+| [jayeon-platform](https://github.com/xoxoworld/jayeon-platform) 관리자 화면의 Supabase 로그인 토큰 | ES256 | `SUPABASE_URL`의 공개키(JWKS)와 발급자 · `authenticated` 대상 확인 | 토큰의 `app_role` 클레임 (`owner` · `staff` · `demo`) |
+
+`SUPABASE_URL`을 비워 두면 Supabase 토큰은 받지 않고(401), 알고리즘을 `HS256`/`ES256` 외로 바꾼 토큰도 거절합니다. 유효한 Supabase 토큰이어도 `app_role`이 없으면 403입니다.
+
+| 역할 | 예약 목록 · 취소 | 방문 시간 추가 | 방문 시간 삭제 |
+| --- | --- | --- | --- |
+| `owner` · `staff` | 모든 예약 | 제한 없음 | 예약 기록이 없는 모든 시간 |
+| `demo` | 시드 예약(`source = 'seed'`)만 | `source = 'demo'` 시간으로, 앞으로의 시간 최대 20개 | `source = 'demo'` 시간만 (그 밖의 시간은 404) |
 
 ## 데이터 모델
 
@@ -76,6 +95,7 @@ erDiagram
     int id PK
     timestamptz starts_at UK
     timestamptz ends_at "check > starts_at"
+    text source "admin | demo"
   }
   bookings {
     int id PK
@@ -85,6 +105,8 @@ erDiagram
     text address
     text memo
     text status "confirmed | cancelled"
+    text source "public | seed"
+    text cancelled_by
     text idempotency_key UK
     text request_hash
     timestamptz created_at
@@ -106,7 +128,7 @@ erDiagram
 | 서버 | Node.js 24, Express 5 (async 에러 자동 전달), TypeScript (strict) |
 | DB | PostgreSQL (`pg`), 로컬 · 테스트는 [PGlite](https://pglite.dev) (WASM으로 프로세스 안에서 도는 실제 Postgres) |
 | 검증 · 인증 | Zod 4, jose (JWT), bcryptjs |
-| 테스트 | Vitest + Supertest — HTTP 요청부터 DB까지 실제로 거치는 테스트 33개 |
+| 테스트 | Vitest + Supertest — HTTP 요청부터 DB까지 실제로 거치는 테스트 55개 |
 | CI | GitHub Actions — 같은 테스트를 PGlite와 **PostgreSQL 17 서버**에서 각각 실행 |
 
 ## 로컬 실행
@@ -132,7 +154,7 @@ npm run dev                     # http://localhost:3000
 
 - Render 무료 Postgres는 30일 후 삭제되므로 DB는 Neon에 둡니다.
 - 마이그레이션은 서버가 시작할 때 적용됩니다(`npm start`).
-- 환경변수: `DATABASE_URL`(Neon 연결 문자열), `CORS_ORIGINS`(예약 화면이 있는 사이트), `JWT_SECRET`(Render가 생성), `TRUST_PROXY=3`(요청 제한이 실제 클라이언트 IP를 보도록. 아래 트러블슈팅 참고).
+- 환경변수: `DATABASE_URL`(Neon 연결 문자열), `CORS_ORIGINS`(예약 화면이 있는 사이트), `JWT_SECRET`(Render가 생성), `SUPABASE_URL`(jayeon의 Supabase 프로젝트 URL, 관리자 화면 토큰 검증용. 없으면 자체 로그인만 사용), `TRUST_PROXY=3`(요청 제한이 실제 클라이언트 IP를 보도록. 아래 트러블슈팅 참고).
 - 관리자 계정과 방문 시간은 로컬에서 `DATABASE_URL`을 Neon으로 두고 `create-admin` · `seed-slots`를 실행해 만듭니다.
 - 무료 인스턴스는 15분 동안 요청이 없으면 잠들고, 다음 요청에서 깨어나는 데 1분 정도 걸립니다.
 
@@ -142,7 +164,7 @@ npm run dev                     # http://localhost:3000
 
 | 언제 | 무엇을 |
 | --- | --- |
-| 매일 04:00 KST | `npm run reset-demo` — 예약을 모두 지우고 지난 시간을 정리한 뒤, 오늘부터 14일치 방문 시간을 채움. SQL 한 문장(데이터 변경 CTE)이라 중간에 실패해도 반쯤 지워진 상태가 남지 않음 |
+| 매일 04:00 KST | `npm run reset-demo` — 예약을 모두 지우고 지난 시간과 데모 계정이 추가한 시간(`source = 'demo'`)을 정리한 뒤, 오늘부터 14일치 방문 시간을 채우고 **시드 예약 5건**(1건은 취소 상태, 전화번호 `010-0000-0001`~`0005`)을 다시 만듦. 삭제(예약 · 시간, 한 문장) → 시간 채우기 → 시드 예약 삽입의 세 문장으로 나뉘어 있음. 같은 문장 안의 CTE는 한 스냅샷을 보므로, 삭제와 채우기를 합치면 데모 계정이 만든 시간이 같은 시각에 있을 때 채우기가 충돌로 건너뛰고 삭제만 되어 시간이 사라짐. 중간에 실패하면 다시 실행해 같은 결과를 얻음 |
 | 08:00–21:50 KST, 10분마다 | `/health` 호출로 서버를 깨워 둠 (낮 시간 콜드 스타트 방지) |
 | 수동 | Actions 탭 → Demo → Run workflow (초기화) |
 
