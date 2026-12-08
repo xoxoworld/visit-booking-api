@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { demoSlots, resetDemo } from "../src/demo.ts";
+import { demoSlots, resetDemo, SEED_BOOKINGS } from "../src/demo.ts";
 import { booking, NOW, useTestApp } from "./helpers.ts";
 
 const HOUR = 3_600_000;
@@ -30,16 +30,33 @@ describe("resetDemo", () => {
     await t.api().post("/bookings").send(booking(future)).expect(201);
 
     const expected = demoSlots(NOW).filter((s) => s.startsAt !== new Date(NOW.getTime() + 24 * HOUR).toISOString());
-    expect(await resetDemo(t.db, NOW)).toEqual({ deletedBookings: 1, deletedSlots: 1, addedSlots: expected.length });
+    expect(await resetDemo(t.db, NOW)).toEqual({ deletedBookings: 1, deletedSlots: 1, addedSlots: expected.length, seedBookings: 5 });
 
-    expect((await t.db.query("select count(*)::int as n from bookings")).rows[0]).toEqual({ n: 0 });
+    expect((await t.db.query("select count(*)::int as n from bookings where source <> 'seed'")).rows[0]).toEqual({ n: 0 });
     const { rows } = await t.db.query<{ id: number }>("select id from slots where starts_at <= $1", [NOW.toISOString()]);
     expect(rows).toEqual([]);
     expect((await t.db.query("select 1 from slots where id = $1", [future])).rows).toHaveLength(1);
   });
 
-  it("changes nothing when run twice", async () => {
-    await resetDemo(t.db, NOW);
-    expect(await resetDemo(t.db, NOW)).toEqual({ deletedBookings: 0, deletedSlots: 0, addedSlots: 0 });
+  it("recreates 5 seed bookings (1 cancelled) and removes demo slots", async () => {
+    await t.db.query("insert into slots (starts_at, ends_at, source) values ($1, $2, 'demo')", [
+      new Date(NOW.getTime() + 100 * HOUR).toISOString(),
+      new Date(NOW.getTime() + 101 * HOUR).toISOString(),
+    ]);
+    const result = await resetDemo(t.db, NOW);
+    expect(result.seedBookings).toBe(5);
+    expect((await t.db.query("select count(*)::int as n from slots where source = 'demo'")).rows[0]).toEqual({ n: 0 });
+    const { rows } = await t.db.query<{ status: string; phone: string }>(
+      "select status, phone from bookings where source = 'seed' order by phone",
+    );
+    expect(rows.map((r) => r.phone)).toEqual(SEED_BOOKINGS.map((b) => b.phone));
+    expect(rows.filter((r) => r.status === "cancelled")).toHaveLength(1);
   });
-});
+
+  it("is idempotent", async () => {
+    await resetDemo(t.db, NOW);
+    const second = await resetDemo(t.db, NOW);
+    expect(second).toEqual({ deletedBookings: 5, deletedSlots: 0, addedSlots: 0, seedBookings: 5 });
+    expect((await t.db.query("select count(*)::int as n from bookings where source = 'seed'")).rows[0]).toEqual({ n: 5 });
+  });
+  });
