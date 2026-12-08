@@ -71,6 +71,8 @@ describe("processOutbox", () => {
     const s = fakeSender({ ok: true, id: "re_123" });
 
     expect(await run(s.send)).toEqual({ sent: 1, retried: 0, failed: 0, skipped: 0 });
+    const created = (await t.db.query<{ created_at: Date }>("select created_at from notifications where booking_id = $1", [id])).rows[0]!
+      .created_at;
     expect(s.calls).toEqual([
       {
         id,
@@ -79,6 +81,7 @@ describe("processOutbox", () => {
         address: "경기도 화성시 예시로 1",
         memo: null,
         startsAt: at(24 * HOUR),
+        notificationCreatedAt: created,
       },
     ]);
     const r = await row(id);
@@ -151,7 +154,17 @@ describe("processOutbox", () => {
     expect(await run(s.send)).toEqual({ sent: 0, retried: 0, failed: 1, skipped: 0 });
     expect(s.calls).toHaveLength(0);
     // The claim does not count past MAX_ATTEMPTS.
-    expect(await row(id)).toMatchObject({ status: "failed", attempts: 5, last_error: "MAX_ATTEMPTS", locked_until: null });
+    expect(await row(id)).toMatchObject({ status: "failed", attempts: 5, last_error: "MAX_ATTEMPTS (503 Service Unavailable)", locked_until: null });
+  });
+
+  it("fails an expired 5th attempt without a previous error as plain MAX_ATTEMPTS", async () => {
+    const id = await newBooking();
+    await t.db.query("update notifications set status = 'sending', attempts = 5, locked_until = $2 where booking_id = $1", [
+      id,
+      at(-MIN).toISOString(),
+    ]);
+    expect(await run(fakeSender().send)).toEqual({ sent: 0, retried: 0, failed: 1, skipped: 0 });
+    expect(await row(id)).toMatchObject({ status: "failed", last_error: "MAX_ATTEMPTS" });
   });
 
   it("skips cancelled and stale bookings", async () => {

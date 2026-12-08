@@ -33,5 +33,8 @@ services:
         sync: false
       - key: NOTIFY_TO
         sync: false
+      # 보내는 주소. 선택 사항이며 비우면 Resend 테스트 발신자를 쓴다.
+      - key: NOTIFY_FROM
+        sync: false
       - key: NOTIFY_DAILY_CAP
         value: "50"

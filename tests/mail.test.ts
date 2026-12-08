@@ -8,6 +8,7 @@ const base: NotificationBooking = {
   address: "경기도 화성시 동탄대로 100",
   memo: null,
   startsAt: new Date("2026-12-11T04:00:00Z"),
+  notificationCreatedAt: new Date("2026-12-09T01:02:03.456Z"),
 };
 
 describe("bookingEmail", () => {
@@ -54,7 +55,7 @@ describe("resendSender", () => {
     expect(seen!.init.headers).toMatchObject({
       Authorization: "Bearer k",
       "Content-Type": "application/json",
-      "Idempotency-Key": "booking-notification-7",
+      "Idempotency-Key": `booking-notification-7-${base.notificationCreatedAt.getTime()}`,
     });
     const { subject, html } = bookingEmail(base);
     expect(JSON.parse(seen!.init.body as string)).toEqual({
@@ -80,6 +81,24 @@ describe("resendSender", () => {
     const result = await resendSender({ ...opts, fetch })(base);
     expect(result).toMatchObject({ ok: false, retry });
     expect((result as { error: string }).error.startsWith(`${status} `)).toBe(true);
+  });
+
+  it("fails without retry on a 409 invalid_idempotent_request", async () => {
+    const fetch = (async () => json(409, { name: "invalid_idempotent_request", message: "x" })) as typeof globalThis.fetch;
+    expect(await resendSender({ ...opts, fetch })(base)).toEqual({
+      ok: false,
+      retry: false,
+      error: "409 invalid_idempotent_request",
+    });
+  });
+
+  it("still retries other 409 responses", async () => {
+    const fetch = (async () => json(409, { name: "concurrent_idempotent_requests", message: "x" })) as typeof globalThis.fetch;
+    expect(await resendSender({ ...opts, fetch })(base)).toEqual({
+      ok: false,
+      retry: true,
+      error: "409 concurrent_idempotent_requests",
+    });
   });
 
   it("uses the provider error name for a 4xx JSON body", async () => {

@@ -14,6 +14,8 @@ export type NotificationBooking = {
   address: string;
   memo: string | null;
   startsAt: Date;
+  /** `created_at` of the notification row. Part of the idempotency key so ids reused across databases do not collide. */
+  notificationCreatedAt: Date;
 };
 
 export type SendResult = { ok: true; id: string } | { ok: false; retry: boolean; error: string };
@@ -83,7 +85,7 @@ export function resendSender(opts: {
         headers: {
           Authorization: `Bearer ${opts.apiKey}`,
           "Content-Type": "application/json",
-          "Idempotency-Key": `booking-notification-${b.id}`,
+          "Idempotency-Key": `booking-notification-${b.id}-${b.notificationCreatedAt.getTime()}`,
         },
         body: JSON.stringify({ from: opts.from, to: [opts.to], subject, html }),
         signal,
@@ -96,7 +98,10 @@ export function resendSender(opts: {
         if (typeof id !== "string" || !id) return { ok: false, retry: true, error: "BAD_RESPONSE" };
         return { ok: true, id };
       }
-      const error = `${res.status} ${await errorName(res)}`.trim();
+      const name = await errorName(res);
+      const error = `${res.status} ${name}`.trim();
+      // Same key with a different payload: retrying the same request can never succeed.
+      if (res.status === 409 && name === "invalid_idempotent_request") return { ok: false, retry: false, error };
       return { ok: false, retry: res.status >= 500 || RETRY_STATUSES.has(res.status), error };
     } catch {
       return { ok: false, retry: true, error: signal.aborted ? "TIMEOUT" : "NETWORK" };
