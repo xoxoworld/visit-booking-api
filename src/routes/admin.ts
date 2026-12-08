@@ -1,7 +1,7 @@
-import { Router } from "express";
+import { Router, type Response } from "express";
 import { z } from "zod";
-import { login, requireAdmin } from "../auth.ts";
-import { toBooking, type BookingRow } from "../bookings.ts";
+import { actorOf, login, requireAdmin, type SupabaseAuth } from "../auth.ts";
+import { toAdminBooking, type AdminBookingRow } from "../bookings.ts";
 import type { Db } from "../db.ts";
 import { HttpError } from "../errors.ts";
 import { parse } from "../validate.ts";
@@ -17,6 +17,14 @@ const slotsBody = z.object({
     )
     .min(1)
     .max(200),
+});
+
+const DAY = 86_400_000;
+const DEMO_SLOT_LIMIT = 20;
+
+const slotsQuery = z.object({
+  from: z.iso.datetime({ offset: true }).optional(),
+  to: z.iso.datetime({ offset: true }).optional(),
 });
 
 const listQuery = z.object({
@@ -37,7 +45,7 @@ function decodeCursor(cursor: string) {
   throw new HttpError(400, "INVALID_CURSOR", "cursor 값이 올바르지 않습니다.");
 }
 
-export function adminRoutes(db: Db, jwtSecret: string, now: () => Date) {
+export function adminRoutes(db: Db, jwtSecret: string, now: () => Date, supabase?: SupabaseAuth) {
   const router = Router();
 
   router.post("/login", async (req, res) => {
@@ -45,7 +53,7 @@ export function adminRoutes(db: Db, jwtSecret: string, now: () => Date) {
     res.json({ token: await login(db, jwtSecret, email, password) });
   });
 
-  router.use(requireAdmin(jwtSecret));
+  router.use(requireAdmin(jwtSecret, supabase));
 
   // What the proxies in front of the app send, so TRUST_PROXY can be set from evidence:
   // the rate limiter keys on req.ip, which must be the client's address, not a proxy's.
@@ -63,49 +71,127 @@ export function adminRoutes(db: Db, jwtSecret: string, now: () => Date) {
     });
   });
 
+  router.get("/slots", async (req, res) => {
+    const q = parse(slotsQuery, req.query);
+    const from = q.from ? new Date(q.from) : now();
+    const to = q.to ? new Date(q.to) : new Date(from.getTime() + 14 * DAY);
+    if (to <= from || to.getTime() - from.getTime() > 62 * DAY) {
+      throw new HttpError(400, "VALIDATION_FAILED", "조회 기간은 62일 이내여야 합니다.");
+    }
+    const { rows } = await db.query<{
+      id: number;
+      starts_at: Date;
+      ends_at: Date;
+      source: "admin" | "demo";
+      booking_id: number | null;
+      booking_status: "confirmed" | "cancelled" | null;
+    }>(
+      `select s.id, s.starts_at, s.ends_at, s.source, b.id as booking_id, b.status as booking_status
+         from slots s
+         left join lateral (
+           select id, status from bookings where slot_id = s.id
+            order by (status = 'confirmed') desc, id desc limit 1
+         ) b on true
+        where s.starts_at >= $1 and s.starts_at < $2
+        order by s.starts_at`,
+      [from.toISOString(), to.toISOString()],
+    );
+    res.json({
+      items: rows.map((r) => ({
+        id: r.id,
+        startsAt: r.starts_at.toISOString(),
+        endsAt: r.ends_at.toISOString(),
+        source: r.source,
+        booking: r.booking_id === null ? null : { id: r.booking_id, status: r.booking_status },
+      })),
+    });
+  });
+
   router.post("/slots", async (req, res) => {
     const { slots } = parse(slotsBody, req.body);
-    const { rows } = await db.query(
-      `insert into slots (starts_at, ends_at)
-       select (s->>'startsAt')::timestamptz, (s->>'endsAt')::timestamptz
-         from jsonb_array_elements($1::jsonb) as s
-       on conflict (starts_at) do nothing
-       returning id`,
-      [JSON.stringify(slots)],
+    if (slots.some((s) => new Date(s.startsAt) <= now())) {
+      throw new HttpError(422, "SLOT_IN_PAST", "이미 시작했거나 지난 시간은 추가할 수 없습니다.");
+    }
+    const demo = actorOf(res).role === "demo";
+    // Quota check and insert in one statement: over the cap inserts nothing.
+    const { rows } = await db.query<{ created: number; over: boolean }>(
+      `with input as (
+         select (s->>'startsAt')::timestamptz as starts_at, (s->>'endsAt')::timestamptz as ends_at
+           from jsonb_array_elements($1::jsonb) as s
+       ),
+       quota as (
+         select ($2::boolean and (select count(*) from slots where source = 'demo' and starts_at > $3::timestamptz)
+                                  + (select count(*) from input) > $5::int) as over
+       ),
+       ins as (
+         insert into slots (starts_at, ends_at, source)
+         select starts_at, ends_at, $4::text from input
+          where not (select over from quota)
+         on conflict (starts_at) do nothing
+         returning id
+       )
+       select (select count(*) from ins)::int as created, (select over from quota) as over`,
+      [JSON.stringify(slots), demo, now().toISOString(), demo ? "demo" : "admin", DEMO_SLOT_LIMIT],
     );
-    res.status(201).json({ created: rows.length });
+    if (rows[0]!.over) {
+      throw new HttpError(429, "DEMO_QUOTA", `데모 계정은 시간을 최대 ${DEMO_SLOT_LIMIT}개까지만 추가할 수 있습니다.`);
+    }
+    res.status(201).json({ created: rows[0]!.created });
   });
+
+  router.delete("/slots/:id", async (req, res) => {
+    const id = parse(z.coerce.number().int().positive(), req.params.id);
+    const demo = actorOf(res).role === "demo";
+    const deleted = await db.query(
+      `delete from slots s
+        where s.id = $1 and ($2::boolean = false or s.source = 'demo')
+          and not exists (select 1 from bookings where slot_id = s.id)
+        returning s.id`,
+      [id, demo],
+    );
+    if (deleted.rows.length > 0) return void res.status(204).end();
+    const slot = (await db.query<{ source: string }>("select source from slots where id = $1", [id])).rows[0];
+    if (!slot || (demo && slot.source !== "demo")) throw new HttpError(404, "SLOT_NOT_FOUND", "없는 시간입니다.");
+    throw new HttpError(409, "SLOT_HAS_BOOKING", "예약 기록이 있는 시간은 삭제할 수 없습니다.");
+  });
+
+  // demo sees and cancels only seed bookings; everyone else sees all.
+  const seedOnly = (res: Response) => actorOf(res).role === "demo";
+  const select = `select b.*, s.starts_at, s.ends_at from bookings b join slots s on s.id = b.slot_id`;
 
   router.get("/bookings", async (req, res) => {
     const q = parse(listQuery, req.query);
     const before = q.cursor ? decodeCursor(q.cursor) : null;
-    const { rows } = await db.query<BookingRow>(
-      `select * from bookings
-        where ($1::text is null or status = $1)
-          and ($2::int is null or id < $2)
-        order by id desc
+    const { rows } = await db.query<AdminBookingRow>(
+      `${select}
+        where ($1::text is null or b.status = $1)
+          and ($2::int is null or b.id < $2)
+          and ($4::boolean = false or b.source = 'seed')
+        order by b.id desc
         limit $3`,
-      [q.status ?? null, before, q.limit + 1],
+      [q.status ?? null, before, q.limit + 1, seedOnly(res)],
     );
     const items = rows.slice(0, q.limit);
     const last = items.at(-1);
     res.json({
-      items: items.map(toBooking),
+      items: items.map(toAdminBooking),
       nextCursor: rows.length > q.limit && last ? encodeCursor(last.id) : null,
     });
   });
 
   router.post("/bookings/:id/cancel", async (req, res) => {
     const id = parse(z.coerce.number().int().positive(), req.params.id);
-    const { rows } = await db.query<BookingRow>(
-      `update bookings set status = 'cancelled', cancelled_at = $2
-        where id = $1 and status = 'confirmed'
-        returning *`,
-      [id, now().toISOString()],
+    const demo = seedOnly(res);
+    await db.query(
+      `update bookings set status = 'cancelled', cancelled_at = $2, cancelled_by = $3
+        where id = $1 and status = 'confirmed' and ($4::boolean = false or source = 'seed')`,
+      [id, now().toISOString(), actorOf(res).id, demo],
     );
-    const booking = rows[0] ?? (await db.query<BookingRow>("select * from bookings where id = $1", [id])).rows[0];
+    const booking = (
+      await db.query<AdminBookingRow>(`${select} where b.id = $1 and ($2::boolean = false or b.source = 'seed')`, [id, demo])
+    ).rows[0];
     if (!booking) throw new HttpError(404, "BOOKING_NOT_FOUND", "없는 예약입니다.");
-    res.json(toBooking(booking));
+    res.json(toAdminBooking(booking));
   });
 
   return router;
