@@ -51,24 +51,27 @@ function seedStart(slots: { startsAt: string }[], dayIndex: number) {
 /**
  * Daily demo reset: deletes every booking, every past slot and every slot demo visitors added,
  * refills demoSlots, then recreates the seed bookings (one per slot, one of them cancelled).
- * The first statement is atomic (data-modifying CTEs). The seed insert has to be a second
- * statement because a CTE cannot see rows inserted in the same statement; if it fails halfway,
- * running the reset again gives the same result.
+ * Three statements, because sibling CTEs share one snapshot: an insert in the same statement as the
+ * delete would see a demo slot at a demo time as a conflict, skip it, and lose it when the delete runs.
+ * Each statement is atomic, and a failure between them is fixed by running the reset again.
  */
 export async function resetDemo(db: Db, now: Date) {
   const slots = demoSlots(now);
-  const { rows } = await db.query<{ deletedBookings: number; deletedSlots: number; addedSlots: number }>(
+  const { rows: deleted } = await db.query<{ deletedBookings: number; deletedSlots: number }>(
     `with b as (delete from bookings returning 1),
-          s as (delete from slots where starts_at <= $1 or source = 'demo' returning 1),
-          i as (insert into slots (starts_at, ends_at)
+          s as (delete from slots where starts_at <= $1 or source = 'demo' returning 1)
+     select (select count(*) from b)::int as "deletedBookings",
+            (select count(*) from s)::int as "deletedSlots"`,
+    [now.toISOString()],
+  );
+  const { rows: added } = await db.query<{ addedSlots: number }>(
+    `with i as (insert into slots (starts_at, ends_at)
                 select (x->>'startsAt')::timestamptz, (x->>'endsAt')::timestamptz
-                  from jsonb_array_elements($2::jsonb) x
+                  from jsonb_array_elements($1::jsonb) x
                 on conflict (starts_at) do nothing
                 returning 1)
-     select (select count(*) from b)::int as "deletedBookings",
-            (select count(*) from s)::int as "deletedSlots",
-            (select count(*) from i)::int as "addedSlots"`,
-    [now.toISOString(), JSON.stringify(slots)],
+     select count(*)::int as "addedSlots" from i`,
+    [JSON.stringify(slots)],
   );
   const seeds = SEED_BOOKINGS.map((b) => ({ ...b, startsAt: seedStart(slots, b.dayIndex), cancelled: b.cancelled ?? false }));
   const seeded = await db.query(
@@ -81,5 +84,5 @@ export async function resetDemo(db: Db, now: Date) {
      returning id`,
     [JSON.stringify(seeds), now.toISOString()],
   );
-  return { ...rows[0]!, seedBookings: seeded.rows.length };
+  return { ...deleted[0]!, ...added[0]!, seedBookings: seeded.rows.length };
 }
