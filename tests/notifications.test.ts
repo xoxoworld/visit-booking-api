@@ -1,3 +1,4 @@
+import express from "express";
 import request from "supertest";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createApp } from "../src/app.ts";
@@ -53,6 +54,27 @@ describe("wiring", () => {
 
   afterEach(() => kicks.mockClear());
 
+  it("kicks only after the response has been sent", async () => {
+    const sentAtKick: boolean[] = [];
+    let res_: { headersSent: boolean } | undefined;
+    const outer = express();
+    outer.use((_req, res, next) => {
+      res_ = res;
+      next();
+    });
+    outer.use(
+      createApp({
+        db: t.db,
+        jwtSecret: JWT_SECRET,
+        now: () => NOW,
+        notifier: { kick: () => sentAtKick.push(res_!.headersSent) },
+      }),
+    );
+    const slotId = await t.addSlot(24);
+    await request(outer).post("/bookings").send(booking(slotId)).expect(201);
+    expect(sentAtKick).toEqual([true]);
+  });
+
   it("kicks the notifier after a new booking, not on replay", async () => {
     const slotId = await t.addSlot(24);
     for (let i = 0; i < 2; i++) {
@@ -71,12 +93,27 @@ describe("wiring", () => {
     });
 
     it("answers 201 even when sending hangs", async () => {
+      let entered!: () => void;
+      const sendStarted = new Promise<void>((resolve) => (entered = resolve));
       const gate = new Promise<SendResult>((resolve) => (release = resolve));
-      notifier = createNotifier({ db: t.db, send: () => gate, now: () => NOW, dailyCap: 50 });
+      let settled = false;
+      void gate.then(() => (settled = true));
+      notifier = createNotifier({
+        db: t.db,
+        send: () => {
+          entered();
+          return gate;
+        },
+        now: () => NOW,
+        dailyCap: 50,
+      });
       notifier.start();
       const app = createApp({ db: t.db, jwtSecret: JWT_SECRET, now: () => NOW, notifier });
       const slotId = await t.addSlot(24);
       await request(app).post("/bookings").send(booking(slotId)).expect(201);
+      // The send really started for this booking, and it is still hanging although the 201 is out.
+      await sendStarted;
+      expect(settled).toBe(false);
     });
   });
 });
