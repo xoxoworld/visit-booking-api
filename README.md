@@ -31,7 +31,8 @@
 | `GET` | `/admin/slots?from&to` | 방문 시간 목록과 예약 여부 (기본 14일, 최대 62일) | Bearer |
 | `POST` | `/admin/slots` | 방문 시간 일괄 등록 (이미 있는 시작 시각은 건너뜀, 지난 시간은 422) | Bearer |
 | `DELETE` | `/admin/slots/:id` | 방문 시간 삭제 (예약 기록이 있으면 409) | Bearer |
-| `GET` | `/admin/bookings?status&limit&cursor` | 예약 목록, 최신순 | Bearer |
+| `GET` | `/admin/bookings?status&limit&cursor` | 예약 목록, 최신순. 각 항목에 알림 상태 `notification: { status, attempts, lastError, sentAt } | null` 포함 | Bearer |
+| `GET` | `/admin/notifications/summary` | 알림 켜짐 여부, 하루 한도, 오늘(KST) 보냄 · 대기 · 실패 · 건너뜀 건수, 남은 한도 (고객 예약만 셈, `demo` 역할도 조회 가능) | Bearer |
 | `POST` | `/admin/bookings/:id/cancel` | 예약 취소 | Bearer |
 | `GET` | `/health` | 상태 확인 | – |
 
@@ -69,6 +70,24 @@ Idempotency-Key: 7f9c2a40-...
 | `TOO_MANY_REQUESTS` · `DEMO_QUOTA` | 429 | 요청 제한 초과 · 데모 계정의 시간 추가 한도(20개) 초과 |
 
 </details>
+
+## 새 예약 알림
+
+고객이 예약하면 관리자에게 메일 한 통을 보냅니다([Resend](https://resend.com)). 메일 발송이 실패해도 예약은 성공해야 하므로, 예약과 **같은 문장**에서 알림 행(`notifications`, 아웃박스)을 함께 저장하고 발송은 따로 처리합니다.
+
+- **발송**: 예약 직후 바로 한 번 시도하고, 서버가 깨어 있는 동안 60초마다 밀린 알림을 다시 처리합니다. 여러 인스턴스가 같은 행을 집지 않도록 `for update skip locked`로 잠급니다.
+- **재시도**: 실패하면 1분 · 5분 · 30분 · 2시간 간격으로 다시 보내고, 최대 5번 시도한 뒤 `failed`로 둡니다. 예약마다 같은 `Idempotency-Key`를 보내서, 응답만 놓친 경우에도 메일이 두 번 가지 않습니다.
+- **하루 한도**: 기본 50통(KST 기준 하루). 한도를 넘으면 미루지 않고 `skipped`로 기록합니다. 예약 폭주가 메일 폭주로 이어지지 않게 하려는 것입니다.
+- **건너뜀**: 보내기 전에 이미 취소된 예약, 24시간이 지난 오래된 알림은 `skipped`로 둡니다.
+- **관리자 화면**: 예약 목록의 `notification`과 `/admin/notifications/summary`로 상태를 봅니다. 데모 초기화는 `sent` · `pending` · `failed` 예시 알림을 시드 예약에 붙여 둡니다(시드 예약은 실제로 보내지 않음).
+
+| 환경변수 | 내용 |
+| --- | --- |
+| `RESEND_API_KEY` · `NOTIFY_TO` | 둘 다 있어야 켜집니다. 하나라도 비면 알림이 꺼지고 예약은 그대로 동작 |
+| `NOTIFY_FROM` | 보내는 주소. 비우면 Resend 테스트 발신자를 씁니다 |
+| `NOTIFY_DAILY_CAP` | 하루 최대 발송 수 (기본 50) |
+
+Resend 테스트 발신자는 **계정 주인의 주소로만** 보낼 수 있습니다. 다른 주소로 보내려면 도메인 인증이 필요합니다. 고객에게 보내는 메일은 없습니다.
 
 ## 관리자 인증과 역할
 
@@ -112,6 +131,16 @@ erDiagram
     timestamptz created_at
     timestamptz cancelled_at
   }
+  bookings ||--o| notifications : "booking_id"
+  notifications {
+    bigint id PK
+    int booking_id FK,UK
+    text status "pending | sending | sent | failed | skipped"
+    int attempts
+    timestamptz next_attempt_at
+    text last_error
+    timestamptz sent_at
+  }
   admins {
     int id PK
     text email UK
@@ -128,7 +157,7 @@ erDiagram
 | 서버 | Node.js 24, Express 5 (async 에러 자동 전달), TypeScript (strict) |
 | DB | PostgreSQL (`pg`), 로컬 · 테스트는 [PGlite](https://pglite.dev) (WASM으로 프로세스 안에서 도는 실제 Postgres) |
 | 검증 · 인증 | Zod 4, jose (JWT), bcryptjs |
-| 테스트 | Vitest + Supertest — HTTP 요청부터 DB까지 실제로 거치는 테스트 55개 |
+| 테스트 | Vitest + Supertest — HTTP 요청부터 DB까지 실제로 거치는 테스트 111개 |
 | CI | GitHub Actions — 같은 테스트를 PGlite와 **PostgreSQL 17 서버**에서 각각 실행 |
 
 ## 로컬 실행
@@ -154,7 +183,7 @@ npm run dev                     # http://localhost:3000
 
 - Render 무료 Postgres는 30일 후 삭제되므로 DB는 Neon에 둡니다.
 - 마이그레이션은 서버가 시작할 때 적용됩니다(`npm start`).
-- 환경변수: `DATABASE_URL`(Neon 연결 문자열), `CORS_ORIGINS`(예약 화면이 있는 사이트), `JWT_SECRET`(Render가 생성), `SUPABASE_URL`(jayeon의 Supabase 프로젝트 URL, 관리자 화면 토큰 검증용. 없으면 자체 로그인만 사용), `TRUST_PROXY=3`(요청 제한이 실제 클라이언트 IP를 보도록. 아래 트러블슈팅 참고).
+- 환경변수: `DATABASE_URL`(Neon 연결 문자열), `CORS_ORIGINS`(예약 화면이 있는 사이트), `JWT_SECRET`(Render가 생성), `SUPABASE_URL`(jayeon의 Supabase 프로젝트 URL, 관리자 화면 토큰 검증용. 없으면 자체 로그인만 사용), `RESEND_API_KEY` · `NOTIFY_TO` · `NOTIFY_FROM` · `NOTIFY_DAILY_CAP`(새 예약 알림, 위 "새 예약 알림" 참고. 키를 비우면 꺼짐), `TRUST_PROXY=3`(요청 제한이 실제 클라이언트 IP를 보도록. 아래 트러블슈팅 참고).
 - 관리자 계정과 방문 시간은 로컬에서 `DATABASE_URL`을 Neon으로 두고 `create-admin` · `seed-slots`를 실행해 만듭니다.
 - 무료 인스턴스는 15분 동안 요청이 없으면 잠들고, 다음 요청에서 깨어나는 데 1분 정도 걸립니다.
 
@@ -164,7 +193,7 @@ npm run dev                     # http://localhost:3000
 
 | 언제 | 무엇을 |
 | --- | --- |
-| 매일 04:00 KST | `npm run reset-demo` — 예약을 모두 지우고 지난 시간과 데모 계정이 추가한 시간(`source = 'demo'`)을 정리한 뒤, 오늘부터 14일치 방문 시간을 채우고 **시드 예약 5건**(1건은 취소 상태, 전화번호 `010-0000-0001`~`0005`)을 다시 만듦. 삭제(예약 · 시간, 한 문장) → 시간 채우기 → 시드 예약 삽입의 세 문장으로 나뉘어 있음. 같은 문장 안의 CTE는 한 스냅샷을 보므로, 삭제와 채우기를 합치면 데모 계정이 만든 시간이 같은 시각에 있을 때 채우기가 충돌로 건너뛰고 삭제만 되어 시간이 사라짐. 중간에 실패하면 다시 실행해 같은 결과를 얻음 |
+| 매일 04:00 KST | `npm run reset-demo` — 예약을 모두 지우고 지난 시간과 데모 계정이 추가한 시간(`source = 'demo'`)을 정리한 뒤, 오늘부터 14일치 방문 시간을 채우고 **시드 예약 5건**(1건은 취소 상태, 전화번호 `010-0000-0001`~`0005`)과 예시 알림 5건을 다시 만듦. 삭제(예약 · 시간, 한 문장) → 시간 채우기 → 시드 예약 삽입 → 시드 알림 삽입의 네 문장으로 나뉘어 있음. 같은 문장 안의 CTE는 한 스냅샷을 보므로, 삭제와 채우기를 합치면 데모 계정이 만든 시간이 같은 시각에 있을 때 채우기가 충돌로 건너뛰고 삭제만 되어 시간이 사라짐. 중간에 실패하면 다시 실행해 같은 결과를 얻음 |
 | 08:00–21:50 KST, 10분마다 | `/health` 호출로 서버를 깨워 둠 (낮 시간 콜드 스타트 방지) |
 | 수동 | Actions 탭 → Demo → Run workflow (초기화) |
 
@@ -198,4 +227,4 @@ X-Forwarded-For: <클라이언트>, <Cloudflare, 요청마다 다름>, <Render 1
 
 - **고객 본인 예약 조회 · 취소**: 고객 인증(문자 인증 등)이 필요해 범위 밖으로 뒀습니다.
 - **분산 환경 요청 제한**: 단일 인스턴스 기준입니다. 여러 대로 늘리면 공용 저장소로 바꿔야 합니다.
-- **알림(문자 · 메일)**: 예약 확정 알림은 다음 단계 후보입니다.
+- **고객에게 가는 알림(문자 · 메일)**: 관리자에게 가는 새 예약 메일만 있습니다. 고객 확인 메일은 고객 인증과 함께 다음 단계 후보입니다.
