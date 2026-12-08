@@ -18,6 +18,7 @@ type Claimed = {
   prior_attempts: number;
   attempts: number;
   created_at: Date;
+  last_error: string | null;
   booking_status: "confirmed" | "cancelled";
   customer_name: string;
   phone: string;
@@ -52,7 +53,7 @@ const CLAIM_SQL = `
     join bookings b on b.id = due.booking_id
     join slots s on s.id = b.slot_id
    where n.id = due.id
-  returning n.id, n.booking_id, due.attempts as prior_attempts, n.attempts, n.created_at,
+  returning n.id, n.booking_id, due.attempts as prior_attempts, n.attempts, n.created_at, n.last_error,
             b.status as booking_status, b.customer_name, b.phone, b.address, b.memo, s.starts_at`;
 
 /** Public notifications sent today (KST) plus those another run is sending (claimed today), outside this batch. */
@@ -127,7 +128,7 @@ export async function processOutbox(
       if (await finish(db, r.booking_id, lockedUntil, f)) result[outcome]++;
     };
     if (r.prior_attempts >= MAX_ATTEMPTS) {
-      await done("failed", { status: "failed", lastError: "MAX_ATTEMPTS" });
+      await done("failed", { status: "failed", lastError: r.last_error ? `MAX_ATTEMPTS (${r.last_error})` : "MAX_ATTEMPTS" });
       continue;
     }
     if (r.booking_status === "cancelled") {
@@ -153,6 +154,7 @@ export async function processOutbox(
       address: r.address,
       memo: r.memo,
       startsAt: new Date(r.starts_at),
+      notificationCreatedAt: new Date(r.created_at),
     };
     const res = await send(b);
     if (res.ok) {
