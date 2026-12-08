@@ -1,4 +1,4 @@
-import { UnsecuredJWT } from "jose";
+import { errors, SignJWT, UnsecuredJWT } from "jose";
 import { describe, expect, it } from "vitest";
 import { SUPABASE_ISSUER, supabaseKeys, useTestApp } from "./helpers.ts";
 
@@ -27,6 +27,18 @@ describe("Supabase tokens", () => {
     ];
     for (const token of bad) await t.api().get("/admin/bookings").auth(token, { type: "bearer" }).expect(401);
   });
+  it("rejects a forged HS256 token with Supabase-format claims and a wrong-audience ES256 token with 401", async () => {
+    const forged = await new SignJWT({ app_role: "owner" })
+      .setProtectedHeader({ alg: "HS256" })
+      .setSubject(crypto.randomUUID())
+      .setIssuer(SUPABASE_ISSUER)
+      .setAudience("authenticated")
+      .setIssuedAt()
+      .setExpirationTime("1h")
+      .sign(new TextEncoder().encode("some-other-secret-some-other-secret!"));
+    const wrongAud = await keys.sign({ app_role: "owner" }, { audience: "anon" });
+    for (const token of [forged, wrongAud]) await t.api().get("/admin/bookings").auth(token, { type: "bearer" }).expect(401);
+  });
   it("still accepts the API's own HS256 admin token", async () => {
     await t.api().get("/admin/bookings").auth(await t.token(), { type: "bearer" }).expect(200);
   });
@@ -37,5 +49,26 @@ describe("without SUPABASE_URL", () => {
   it("rejects a Supabase token with 401", async () => {
     const token = await keys.sign({ app_role: "owner" });
     await plain.api().get("/admin/bookings").auth(token, { type: "bearer" }).expect(401);
+  });
+});
+
+describe("when the key server is unreachable", () => {
+  describe.each([
+    ["a JWKS timeout", new errors.JWKSTimeout()],
+    ["a network error", new TypeError("fetch failed")],
+  ])("%s", (_n, err) => {
+    const down = useTestApp({
+      supabase: {
+        issuer: SUPABASE_ISSUER,
+        jwks: async () => {
+          throw err;
+        },
+      },
+    });
+    it("answers 503 AUTH_UNAVAILABLE, not 401", async () => {
+      const token = await keys.sign({ app_role: "owner" });
+      const res = await down.api().get("/admin/bookings").auth(token, { type: "bearer" }).expect(503);
+      expect(res.body.error.code).toBe("AUTH_UNAVAILABLE");
+    });
   });
 });

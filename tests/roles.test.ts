@@ -30,3 +30,13 @@ describe("role-scoped bookings", () => {
     expect(res.body).toMatchObject({ status: "cancelled", cancelledBy: "11111111-1111-1111-1111-111111111111" });
   });
 });
+
+describe("GET /admin/request-info", () => {
+  it("is closed to the demo role (its credentials are public)", async () => {
+    const res = await t.api().get("/admin/request-info").auth(await keys.sign({ app_role: "demo" }), { type: "bearer" }).expect(403);
+    expect(res.body.error.code).toBe("FORBIDDEN");
+  });
+  it("stays open to staff", async () => {
+    await t.api().get("/admin/request-info").auth(await keys.sign({ app_role: "staff" }), { type: "bearer" }).expect(200);
+  });
+});
