@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { demoSlots, resetDemo, SEED_BOOKINGS } from "../src/demo.ts";
+import { processOutbox } from "../src/notify/outbox.ts";
 import { booking, NOW, useTestApp } from "./helpers.ts";
 
 const HOUR = 3_600_000;
@@ -30,7 +31,7 @@ describe("resetDemo", () => {
     await t.api().post("/bookings").send(booking(future)).expect(201);
 
     const expected = demoSlots(NOW).filter((s) => s.startsAt !== new Date(NOW.getTime() + 24 * HOUR).toISOString());
-    expect(await resetDemo(t.db, NOW)).toEqual({ deletedBookings: 1, deletedSlots: 1, addedSlots: expected.length, seedBookings: 5 });
+    expect(await resetDemo(t.db, NOW)).toEqual({ deletedBookings: 1, deletedSlots: 1, addedSlots: expected.length, seedBookings: 5, seedNotifications: 5 });
 
     expect((await t.db.query("select count(*)::int as n from bookings where source <> 'seed'")).rows[0]).toEqual({ n: 0 });
     const { rows } = await t.db.query<{ id: number }>("select id from slots where starts_at <= $1", [NOW.toISOString()]);
@@ -70,10 +71,46 @@ describe("resetDemo", () => {
     expect(cancelled[0]!.cancelled_at).not.toBeNull();
   });
 
+  it("reset recreates seed notifications with example states", async () => {
+    const result = await resetDemo(t.db, NOW);
+    expect(result.seedNotifications).toBe(5);
+    const { rows } = await t.db.query<{
+      customer_name: string;
+      status: string;
+      attempts: number;
+      last_error: string | null;
+      sent_at: Date | null;
+      next_attempt_at: Date;
+    }>(
+      `select b.customer_name, n.status, n.attempts, n.last_error, n.sent_at, n.next_attempt_at
+         from notifications n join bookings b on b.id = n.booking_id order by b.id`,
+    );
+    expect(rows.map((r) => r.customer_name)).toEqual(SEED_BOOKINGS.map((b) => b.customerName));
+    expect(rows.map((r) => [r.status, r.attempts, r.last_error])).toEqual([
+      ["sent", 1, null],
+      ["sent", 1, null],
+      ["pending", 2, "503 Service Unavailable"],
+      ["failed", 1, "422 validation_error"],
+      ["sent", 1, null],
+    ]);
+    expect(rows[0]!.sent_at).toEqual(NOW);
+    expect(rows[2]!.next_attempt_at).toEqual(new Date(NOW.getTime() + 30 * 60_000));
+
+    // seed bookings are not 'public', so the outbox never touches them
+    let calls = 0;
+    const send = async () => {
+      calls++;
+      return { ok: true as const, providerId: "x" };
+    };
+    const later = new Date(NOW.getTime() + 2 * HOUR);
+    await processOutbox(t.db, send as never, { now: later, dailyCap: 50 });
+    expect(calls).toBe(0);
+  });
+
   it("is idempotent", async () => {
     await resetDemo(t.db, NOW);
     const second = await resetDemo(t.db, NOW);
-    expect(second).toEqual({ deletedBookings: 5, deletedSlots: 0, addedSlots: 0, seedBookings: 5 });
+    expect(second).toEqual({ deletedBookings: 5, deletedSlots: 0, addedSlots: 0, seedBookings: 5, seedNotifications: 5 });
     expect((await t.db.query("select count(*)::int as n from bookings where source = 'seed'")).rows[0]).toEqual({ n: 5 });
   });
   });
