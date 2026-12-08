@@ -13,6 +13,6 @@ export function loadConfig() {
     port: Number(process.env.PORT ?? 3000),
     trustProxy: Number(process.env.TRUST_PROXY ?? 0),
     corsOrigins: parseOrigins(process.env.CORS_ORIGINS),
-    supabaseUrl: process.env.SUPABASE_URL?.replace(/\/$/, "") || undefined,
+    supabaseUrl: process.env.SUPABASE_URL?.trim().replace(/\/$/, "") || undefined,
   };
 }

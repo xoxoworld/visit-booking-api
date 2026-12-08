@@ -1,6 +1,6 @@
 import bcrypt from "bcryptjs";
 import type { RequestHandler, Response } from "express";
-import { decodeProtectedHeader, jwtVerify, SignJWT, type JWTVerifyGetKey } from "jose";
+import { decodeProtectedHeader, errors, jwtVerify, SignJWT, type JWTVerifyGetKey } from "jose";
 import type { Db } from "./db.ts";
 import { HttpError } from "./errors.ts";
 
@@ -39,6 +39,16 @@ export const actorOf = (res: Response): Actor => res.locals.actor as Actor;
 
 const unauthorized = () => new HttpError(401, "UNAUTHORIZED", "로그인이 필요합니다.");
 
+/**
+ * Whether a verification failure says nothing about the token: the key server could not be
+ * reached or answered nonsense. Real token problems (signature, exp, iss, aud, ...) are JOSE errors too.
+ */
+const keyServerFailure = (err: unknown) =>
+  !(err instanceof errors.JOSEError) ||
+  err instanceof errors.JWKSTimeout ||
+  err instanceof errors.JWKSInvalid ||
+  err.code === "ERR_JOSE_GENERIC";
+
 /** Accepts the API's own HS256 admin token (owner) and, when configured, Supabase ES256 tokens with an app_role claim. */
 export function requireAdmin(secret: string, supabase?: SupabaseAuth): RequestHandler {
   const key = encoder.encode(secret);
@@ -46,11 +56,12 @@ export function requireAdmin(secret: string, supabase?: SupabaseAuth): RequestHa
     const token = req.headers.authorization?.match(/^Bearer (.+)$/)?.[1];
     if (!token) return next(unauthorized());
     let actor: Actor | undefined;
+    let alg: string | undefined;
     try {
-      const { alg } = decodeProtectedHeader(token);
+      ({ alg } = decodeProtectedHeader(token));
       if (alg === "HS256") {
         const { payload } = await jwtVerify(token, key, { algorithms: ["HS256"] });
-        if (payload.role !== "admin") throw new Error("not admin");
+        if (payload.role !== "admin") throw new errors.JWTInvalid("not admin");
         actor = { id: "admin:" + payload.sub, role: "owner" };
       } else if (alg === "ES256" && supabase) {
         const { payload } = await jwtVerify(token, supabase.jwks, {
@@ -62,9 +73,13 @@ export function requireAdmin(secret: string, supabase?: SupabaseAuth): RequestHa
         if (!role || !payload.sub) return next(new HttpError(403, "FORBIDDEN", "권한이 없습니다. 다시 로그인해 주세요."));
         actor = { id: payload.sub, role };
       } else {
-        throw new Error("unsupported token");
+        throw new errors.JWTInvalid("unsupported token");
       }
-    } catch {
+    } catch (err) {
+      if (alg === "ES256" && keyServerFailure(err)) {
+        console.error("Supabase key server unavailable:", err);
+        return next(new HttpError(503, "AUTH_UNAVAILABLE", "인증 서버에 연결하지 못했습니다. 잠시 후 다시 시도해 주세요."));
+      }
       return next(unauthorized());
     }
     res.locals.actor = actor;
