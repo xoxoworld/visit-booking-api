@@ -23,7 +23,7 @@ const bookingBody = z.object({
 
 const idempotencyKey = z.string().min(1).max(200).optional();
 
-export function publicRoutes(db: Db, now: () => Date, bookingLimiter: RequestHandler) {
+export function publicRoutes(db: Db, now: () => Date, bookingLimiter: RequestHandler, notifier?: { kick(): void }) {
   const router = Router();
 
   router.get("/slots", async (req, res) => {
@@ -89,6 +89,7 @@ export function publicRoutes(db: Db, now: () => Date, bookingLimiter: RequestHan
         [body.slotId, body.customerName, body.phone, body.address, body.memo ?? null, key ?? null, key ? hash : null, now().toISOString()],
       );
       res.status(201).json(toBooking(rows[0]!));
+      notifier?.kick();
     } catch (err) {
       if (pgCode(err) !== "23505") throw err;
       // Two requests with the same key raced: the loser replays the winner.
