@@ -10,6 +10,7 @@ const KST_OFFSET = 9 * 3_600_000;
 const STALE_MS = DAY;
 const DEFAULT_BATCH = 5;
 const DEFAULT_INTERVAL_MS = 60_000;
+const LOCK_MS = 120_000;
 
 type Claimed = {
   id: string | number;
@@ -29,6 +30,7 @@ type Claimed = {
  * One statement: lock due public rows (skipping rows another run holds), mark them `sending` for 2 minutes and
  * count the attempt. A row whose lock is live is not due, so overlapping runs never claim the same row.
  * The attempt count stops at MAX_ATTEMPTS; `prior_attempts` tells a row that had already used them all.
+ * $4 is `now + LOCK_MS`; the final write matches on it, so it doubles as this claim's token.
  */
 const CLAIM_SQL = `
   with due as (
@@ -45,7 +47,7 @@ const CLAIM_SQL = `
   update notifications n
      set status = 'sending',
          attempts = least(n.attempts + 1, $3::int),
-         locked_until = $1::timestamptz + interval '2 minutes'
+         locked_until = $4::timestamptz
     from due
     join bookings b on b.id = due.booking_id
     join slots s on s.id = b.slot_id
@@ -78,17 +80,33 @@ type Finish = {
   nextAttemptAt?: Date;
 };
 
-async function finish(db: Db, bookingId: number, f: Finish) {
-  await db.query(
+/**
+ * Writes the outcome only while this run still holds the claim (`sending` with the lock it set). If the lock
+ * expired and another run re-claimed the row, this write is a late writer and does nothing. Returns whether it applied.
+ */
+async function finish(db: Db, bookingId: number, lockedUntil: string, f: Finish) {
+  const { rows } = await db.query(
     `update notifications
-        set status = $2, last_error = $3, locked_until = null,
-            provider_id = coalesce($4, provider_id),
-            sent_at = coalesce($5::timestamptz, sent_at),
-            next_attempt_at = coalesce($6::timestamptz, next_attempt_at)
-      where booking_id = $1`,
-    [bookingId, f.status, f.lastError, f.providerId ?? null, f.sentAt?.toISOString() ?? null, f.nextAttemptAt?.toISOString() ?? null],
+        set status = $3, last_error = $4, locked_until = null,
+            provider_id = coalesce($5, provider_id),
+            sent_at = coalesce($6::timestamptz, sent_at),
+            next_attempt_at = coalesce($7::timestamptz, next_attempt_at)
+      where booking_id = $1 and status = 'sending' and locked_until = $2::timestamptz
+      returning 1`,
+    [
+      bookingId,
+      lockedUntil,
+      f.status,
+      f.lastError,
+      f.providerId ?? null,
+      f.sentAt?.toISOString() ?? null,
+      f.nextAttemptAt?.toISOString() ?? null,
+    ],
   );
+  return rows.length > 0;
 }
+
+type Outcome = "sent" | "retried" | "failed" | "skipped";
 
 export async function processOutbox(
   db: Db,
@@ -97,34 +115,34 @@ export async function processOutbox(
 ): Promise<{ sent: number; retried: number; failed: number; skipped: number }> {
   const { now, dailyCap } = opts;
   const result = { sent: 0, retried: 0, failed: 0, skipped: 0 };
+  const lockedUntil = new Date(now.getTime() + LOCK_MS).toISOString();
   const claimed = (
-    await db.query<Claimed>(CLAIM_SQL, [now.toISOString(), opts.batch ?? DEFAULT_BATCH, MAX_ATTEMPTS])
+    await db.query<Claimed>(CLAIM_SQL, [now.toISOString(), opts.batch ?? DEFAULT_BATCH, MAX_ATTEMPTS, lockedUntil])
   ).rows.sort((a, b) => Number(a.id) - Number(b.id));
   const batchIds = claimed.map((r) => r.booking_id);
   const [dayStart, dayEnd] = kstDay(now);
 
   for (const r of claimed) {
+    const done = async (outcome: Outcome, f: Finish) => {
+      if (await finish(db, r.booking_id, lockedUntil, f)) result[outcome]++;
+    };
     if (r.prior_attempts >= MAX_ATTEMPTS) {
-      await finish(db, r.booking_id, { status: "failed", lastError: "MAX_ATTEMPTS" });
-      result.failed++;
+      await done("failed", { status: "failed", lastError: "MAX_ATTEMPTS" });
       continue;
     }
     if (r.booking_status === "cancelled") {
-      await finish(db, r.booking_id, { status: "skipped", lastError: "BOOKING_CANCELLED" });
-      result.skipped++;
+      await done("skipped", { status: "skipped", lastError: "BOOKING_CANCELLED" });
       continue;
     }
     if (now.getTime() - new Date(r.created_at).getTime() > STALE_MS) {
-      await finish(db, r.booking_id, { status: "skipped", lastError: "STALE" });
-      result.skipped++;
+      await done("skipped", { status: "skipped", lastError: "STALE" });
       continue;
     }
     const { used } = (
       await db.query<{ used: number }>(USED_TODAY_SQL, [dayStart.toISOString(), dayEnd.toISOString(), batchIds])
     ).rows[0]!;
     if (used >= dailyCap) {
-      await finish(db, r.booking_id, { status: "skipped", lastError: "DAILY_CAP" });
-      result.skipped++;
+      await done("skipped", { status: "skipped", lastError: "DAILY_CAP" });
       continue;
     }
 
@@ -138,15 +156,12 @@ export async function processOutbox(
     };
     const res = await send(b);
     if (res.ok) {
-      await finish(db, r.booking_id, { status: "sent", lastError: null, providerId: res.id, sentAt: now });
-      result.sent++;
+      await done("sent", { status: "sent", lastError: null, providerId: res.id, sentAt: now });
     } else if (res.retry && r.attempts < MAX_ATTEMPTS) {
       const nextAttemptAt = new Date(now.getTime() + RETRY_DELAYS_MS[r.attempts - 1]!);
-      await finish(db, r.booking_id, { status: "pending", lastError: res.error, nextAttemptAt });
-      result.retried++;
+      await done("retried", { status: "pending", lastError: res.error, nextAttemptAt });
     } else {
-      await finish(db, r.booking_id, { status: "failed", lastError: res.error });
-      result.failed++;
+      await done("failed", { status: "failed", lastError: res.error });
     }
   }
   return result;
