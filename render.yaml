@@ -25,3 +25,6 @@ services:
       # Measured with GET /admin/request-info; see tests/proxy.test.ts. Re-check if the limit stops working.
       - key: TRUST_PROXY
         value: "3"
+      # jayeon Supabase 프로젝트 URL. 관리자 화면 토큰 검증용
+      - key: SUPABASE_URL
+        sync: false

@@ -1,6 +1,6 @@
 import bcrypt from "bcryptjs";
-import type { RequestHandler } from "express";
-import { jwtVerify, SignJWT } from "jose";
+import type { RequestHandler, Response } from "express";
+import { decodeProtectedHeader, jwtVerify, SignJWT, type JWTVerifyGetKey } from "jose";
 import type { Db } from "./db.ts";
 import { HttpError } from "./errors.ts";
 
@@ -29,17 +29,45 @@ export async function login(db: Db, secret: string, email: string, password: str
     .sign(encoder.encode(secret));
 }
 
-export function requireAdmin(secret: string): RequestHandler {
+export const ROLES = ["owner", "staff", "demo"] as const;
+export type Role = (typeof ROLES)[number];
+export type Actor = { id: string; role: Role };
+/** Where to verify Supabase-issued (ES256) tokens: the expected issuer and its public keys. */
+export type SupabaseAuth = { issuer: string; jwks: JWTVerifyGetKey };
+
+export const actorOf = (res: Response): Actor => res.locals.actor as Actor;
+
+const unauthorized = () => new HttpError(401, "UNAUTHORIZED", "로그인이 필요합니다.");
+
+/** Accepts the API's own HS256 admin token (owner) and, when configured, Supabase ES256 tokens with an app_role claim. */
+export function requireAdmin(secret: string, supabase?: SupabaseAuth): RequestHandler {
   const key = encoder.encode(secret);
-  return async (req, _res, next) => {
+  return async (req, res, next) => {
     const token = req.headers.authorization?.match(/^Bearer (.+)$/)?.[1];
-    if (!token) return next(new HttpError(401, "UNAUTHORIZED", "로그인이 필요합니다."));
+    if (!token) return next(unauthorized());
+    let actor: Actor | undefined;
     try {
-      const { payload } = await jwtVerify(token, key, { algorithms: ["HS256"] });
-      if (payload.role !== "admin") throw new Error("not admin");
-      next();
+      const { alg } = decodeProtectedHeader(token);
+      if (alg === "HS256") {
+        const { payload } = await jwtVerify(token, key, { algorithms: ["HS256"] });
+        if (payload.role !== "admin") throw new Error("not admin");
+        actor = { id: "admin:" + payload.sub, role: "owner" };
+      } else if (alg === "ES256" && supabase) {
+        const { payload } = await jwtVerify(token, supabase.jwks, {
+          algorithms: ["ES256"],
+          issuer: supabase.issuer,
+          audience: "authenticated",
+        });
+        const role = ROLES.find((r) => r === payload.app_role);
+        if (!role || !payload.sub) return next(new HttpError(403, "FORBIDDEN", "권한이 없습니다. 다시 로그인해 주세요."));
+        actor = { id: payload.sub, role };
+      } else {
+        throw new Error("unsupported token");
+      }
     } catch {
-      next(new HttpError(401, "UNAUTHORIZED", "로그인이 필요합니다."));
+      return next(unauthorized());
     }
+    res.locals.actor = actor;
+    next();
   };
 }

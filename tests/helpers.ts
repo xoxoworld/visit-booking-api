@@ -1,7 +1,8 @@
+import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT } from "jose";
 import request from "supertest";
 import { afterAll, beforeAll, beforeEach } from "vitest";
 import { createApp, type AppOptions } from "../src/app.ts";
-import { createAdmin } from "../src/auth.ts";
+import { createAdmin, type SupabaseAuth } from "../src/auth.ts";
 import { migrate, openDb, resetDb, type Db } from "../src/db.ts";
 
 export const NOW = new Date("2026-12-10T00:00:00Z");
@@ -55,3 +56,24 @@ export const booking = (slotId: number, overrides: Record<string, unknown> = {})
   memo: "창고 지붕 누수",
   ...overrides,
 });
+
+export const SUPABASE_ISSUER = "https://test.supabase.co/auth/v1";
+
+/** A throwaway ES256 key pair standing in for Supabase: `auth` goes to createApp, `sign` mints tokens. */
+export async function supabaseKeys() {
+  const { publicKey, privateKey } = await generateKeyPair("ES256");
+  const jwk = { ...(await exportJWK(publicKey)), alg: "ES256", use: "sig" };
+  const auth: SupabaseAuth = { issuer: SUPABASE_ISSUER, jwks: createLocalJWKSet({ keys: [jwk] }) };
+  return {
+    auth,
+    sign: (claims: Record<string, unknown>, opts: { exp?: string; issuer?: string } = {}) =>
+      new SignJWT(claims)
+        .setProtectedHeader({ alg: "ES256" })
+        .setSubject(crypto.randomUUID())
+        .setIssuer(opts.issuer ?? SUPABASE_ISSUER)
+        .setAudience("authenticated")
+        .setIssuedAt()
+        .setExpirationTime(opts.exp ?? "1h")
+        .sign(privateKey),
+  };
+}
