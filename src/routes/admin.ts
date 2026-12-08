@@ -19,6 +19,14 @@ const slotsBody = z.object({
     .max(200),
 });
 
+const DAY = 86_400_000;
+const DEMO_SLOT_LIMIT = 20;
+
+const slotsQuery = z.object({
+  from: z.iso.datetime({ offset: true }).optional(),
+  to: z.iso.datetime({ offset: true }).optional(),
+});
+
 const listQuery = z.object({
   status: z.enum(["confirmed", "cancelled"]).optional(),
   limit: z.coerce.number().int().min(1).max(100).default(20),
@@ -63,17 +71,88 @@ export function adminRoutes(db: Db, jwtSecret: string, now: () => Date, supabase
     });
   });
 
+  router.get("/slots", async (req, res) => {
+    const q = parse(slotsQuery, req.query);
+    const from = q.from ? new Date(q.from) : now();
+    const to = q.to ? new Date(q.to) : new Date(from.getTime() + 14 * DAY);
+    if (to <= from || to.getTime() - from.getTime() > 62 * DAY) {
+      throw new HttpError(400, "VALIDATION_FAILED", "조회 기간은 62일 이내여야 합니다.");
+    }
+    const { rows } = await db.query<{
+      id: number;
+      starts_at: Date;
+      ends_at: Date;
+      source: "admin" | "demo";
+      booking_id: number | null;
+      booking_status: "confirmed" | "cancelled" | null;
+    }>(
+      `select s.id, s.starts_at, s.ends_at, s.source, b.id as booking_id, b.status as booking_status
+         from slots s
+         left join lateral (
+           select id, status from bookings where slot_id = s.id
+            order by (status = 'confirmed') desc, id desc limit 1
+         ) b on true
+        where s.starts_at >= $1 and s.starts_at < $2
+        order by s.starts_at`,
+      [from.toISOString(), to.toISOString()],
+    );
+    res.json({
+      items: rows.map((r) => ({
+        id: r.id,
+        startsAt: r.starts_at.toISOString(),
+        endsAt: r.ends_at.toISOString(),
+        source: r.source,
+        booking: r.booking_id === null ? null : { id: r.booking_id, status: r.booking_status },
+      })),
+    });
+  });
+
   router.post("/slots", async (req, res) => {
     const { slots } = parse(slotsBody, req.body);
-    const { rows } = await db.query(
-      `insert into slots (starts_at, ends_at)
-       select (s->>'startsAt')::timestamptz, (s->>'endsAt')::timestamptz
-         from jsonb_array_elements($1::jsonb) as s
-       on conflict (starts_at) do nothing
-       returning id`,
-      [JSON.stringify(slots)],
+    if (slots.some((s) => new Date(s.startsAt) <= now())) {
+      throw new HttpError(422, "SLOT_IN_PAST", "이미 시작했거나 지난 시간은 추가할 수 없습니다.");
+    }
+    const demo = actorOf(res).role === "demo";
+    // Quota check and insert in one statement: over the cap inserts nothing.
+    const { rows } = await db.query<{ created: number; over: boolean }>(
+      `with input as (
+         select (s->>'startsAt')::timestamptz as starts_at, (s->>'endsAt')::timestamptz as ends_at
+           from jsonb_array_elements($1::jsonb) as s
+       ),
+       quota as (
+         select ($2::boolean and (select count(*) from slots where source = 'demo' and starts_at > $3::timestamptz)
+                                  + (select count(*) from input) > $5::int) as over
+       ),
+       ins as (
+         insert into slots (starts_at, ends_at, source)
+         select starts_at, ends_at, $4::text from input
+          where not (select over from quota)
+         on conflict (starts_at) do nothing
+         returning id
+       )
+       select (select count(*) from ins)::int as created, (select over from quota) as over`,
+      [JSON.stringify(slots), demo, now().toISOString(), demo ? "demo" : "admin", DEMO_SLOT_LIMIT],
     );
-    res.status(201).json({ created: rows.length });
+    if (rows[0]!.over) {
+      throw new HttpError(429, "DEMO_QUOTA", `데모 계정은 시간을 최대 ${DEMO_SLOT_LIMIT}개까지만 추가할 수 있습니다.`);
+    }
+    res.status(201).json({ created: rows[0]!.created });
+  });
+
+  router.delete("/slots/:id", async (req, res) => {
+    const id = parse(z.coerce.number().int().positive(), req.params.id);
+    const demo = actorOf(res).role === "demo";
+    const deleted = await db.query(
+      `delete from slots s
+        where s.id = $1 and ($2::boolean = false or s.source = 'demo')
+          and not exists (select 1 from bookings where slot_id = s.id)
+        returning s.id`,
+      [id, demo],
+    );
+    if (deleted.rows.length > 0) return void res.status(204).end();
+    const slot = (await db.query<{ source: string }>("select source from slots where id = $1", [id])).rows[0];
+    if (!slot || (demo && slot.source !== "demo")) throw new HttpError(404, "SLOT_NOT_FOUND", "없는 시간입니다.");
+    throw new HttpError(409, "SLOT_HAS_BOOKING", "예약 기록이 있는 시간은 삭제할 수 없습니다.");
   });
 
   // demo sees and cancels only seed bookings; everyone else sees all.
