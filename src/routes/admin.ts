@@ -4,6 +4,7 @@ import { actorOf, login, requireAdmin, type SupabaseAuth } from "../auth.ts";
 import { toAdminBooking, type AdminBookingRow } from "../bookings.ts";
 import type { Db } from "../db.ts";
 import { HttpError } from "../errors.ts";
+import { kstDay } from "../notify/outbox.ts";
 import { parse } from "../validate.ts";
 
 const loginBody = z.object({ email: z.email(), password: z.string().min(1).max(200) });
@@ -45,7 +46,15 @@ function decodeCursor(cursor: string) {
   throw new HttpError(400, "INVALID_CURSOR", "cursor 값이 올바르지 않습니다.");
 }
 
-export function adminRoutes(db: Db, jwtSecret: string, now: () => Date, supabase?: SupabaseAuth) {
+const DEFAULT_DAILY_CAP = 50;
+
+export function adminRoutes(
+  db: Db,
+  jwtSecret: string,
+  now: () => Date,
+  supabase?: SupabaseAuth,
+  notify: { enabled: boolean; dailyCap: number } = { enabled: false, dailyCap: DEFAULT_DAILY_CAP },
+) {
   const router = Router();
 
   router.post("/login", async (req, res) => {
@@ -158,7 +167,11 @@ export function adminRoutes(db: Db, jwtSecret: string, now: () => Date, supabase
 
   // demo sees and cancels only seed bookings; everyone else sees all.
   const seedOnly = (res: Response) => actorOf(res).role === "demo";
-  const select = `select b.*, s.starts_at, s.ends_at from bookings b join slots s on s.id = b.slot_id`;
+  const select = `select b.*, s.starts_at, s.ends_at,
+         n.status as n_status, n.attempts as n_attempts, n.last_error as n_last_error, n.sent_at as n_sent_at
+    from bookings b
+    join slots s on s.id = b.slot_id
+    left join notifications n on n.booking_id = b.id`;
 
   router.get("/bookings", async (req, res) => {
     const q = parse(listQuery, req.query);
@@ -177,6 +190,29 @@ export function adminRoutes(db: Db, jwtSecret: string, now: () => Date, supabase
     res.json({
       items: items.map(toAdminBooking),
       nextCursor: rows.length > q.limit && last ? encodeCursor(last.id) : null,
+    });
+  });
+
+  // Counts only (no PII), so every role may read it, demo included.
+  router.get("/notifications/summary", async (_req, res) => {
+    const [start, end] = kstDay(now());
+    const { rows } = await db.query<{ sent: number; pending: number; sending: number; failed: number; skipped: number }>(
+      `select
+         count(*) filter (where n.status = 'sent' and n.sent_at >= $1::timestamptz and n.sent_at < $2::timestamptz)::int as sent,
+         count(*) filter (where n.status in ('pending', 'sending') and n.created_at >= $1::timestamptz and n.created_at < $2::timestamptz)::int as pending,
+         count(*) filter (where n.status = 'sending')::int as sending,
+         count(*) filter (where n.status = 'failed' and n.created_at >= $1::timestamptz and n.created_at < $2::timestamptz)::int as failed,
+         count(*) filter (where n.status = 'skipped' and n.created_at >= $1::timestamptz and n.created_at < $2::timestamptz)::int as skipped
+       from notifications n join bookings b on b.id = n.booking_id
+      where b.source = 'public'`,
+      [start.toISOString(), end.toISOString()],
+    );
+    const c = rows[0]!;
+    res.json({
+      enabled: notify.enabled,
+      dailyCap: notify.dailyCap,
+      today: { sent: c.sent, pending: c.pending, failed: c.failed, skipped: c.skipped },
+      remainingToday: Math.max(0, notify.dailyCap - c.sent - c.sending),
     });
   });
 

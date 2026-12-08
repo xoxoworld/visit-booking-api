@@ -28,3 +28,13 @@ services:
       # jayeon Supabase 프로젝트 URL. 관리자 화면 토큰 검증용
       - key: SUPABASE_URL
         sync: false
+      # 새 예약 알림 메일(Resend). 키나 수신 주소가 없으면 알림이 꺼진다.
+      - key: RESEND_API_KEY
+        sync: false
+      - key: NOTIFY_TO
+        sync: false
+      # 보내는 주소. 선택 사항이며 비우면 Resend 테스트 발신자를 쓴다.
+      - key: NOTIFY_FROM
+        sync: false
+      - key: NOTIFY_DAILY_CAP
+        value: "50"

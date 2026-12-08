@@ -18,6 +18,10 @@ export type AppOptions = {
   trustProxy?: number;
   /** Sites whose browsers may call the public routes (exact origins). */
   corsOrigins?: readonly string[];
+  /** Told about each new booking so the email goes out right away. Omitted: nothing is kicked. */
+  notifier?: { kick(): void };
+  /** Notification settings, for the admin summary. */
+  notify?: { enabled: boolean; dailyCap: number };
   log?: (err: unknown) => void;
 };
 
@@ -29,6 +33,8 @@ export function createApp({
   rateLimit: limits,
   trustProxy = 0,
   corsOrigins = [],
+  notifier,
+  notify,
   log,
 }: AppOptions) {
   const app = express();
@@ -40,8 +46,8 @@ export function createApp({
   app.get("/health", (_req, res) => {
     res.json({ ok: true });
   });
-  app.use(publicRoutes(db, now, rateLimit(limits ?? { windowMs: 60_000, max: 10 })));
-  app.use("/admin", adminRoutes(db, jwtSecret, now, supabase));
+  app.use(publicRoutes(db, now, rateLimit(limits ?? { windowMs: 60_000, max: 10 }), notifier));
+  app.use("/admin", adminRoutes(db, jwtSecret, now, supabase, notify));
 
   app.use(notFound);
   app.use(errorHandler(log));
