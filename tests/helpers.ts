@@ -45,6 +45,15 @@ export function useTestApp(options: Partial<AppOptions> = {}) {
       );
       return rows[0]!.id;
     },
+    /** Inserts a `source = 'seed'` booking for a slot and returns its id. */
+    async addSeedBooking(slotId: number, status: "confirmed" | "cancelled" = "confirmed") {
+      const { rows } = await ctx.db.query<{ id: number }>(
+        `insert into bookings (slot_id, customer_name, phone, address, status, source)
+         values ($1, '시드 고객', '010-0000-0000', '서울시 예시로 1', $2, 'seed') returning id`,
+        [slotId, status],
+      );
+      return rows[0]!.id;
+    },
   };
 }
 
@@ -69,7 +78,7 @@ export async function supabaseKeys() {
     sign: (claims: Record<string, unknown>, opts: { exp?: string; issuer?: string } = {}) =>
       new SignJWT(claims)
         .setProtectedHeader({ alg: "ES256" })
-        .setSubject(crypto.randomUUID())
+        .setSubject(typeof claims.sub === "string" ? claims.sub : crypto.randomUUID())
         .setIssuer(opts.issuer ?? SUPABASE_ISSUER)
         .setAudience("authenticated")
         .setIssuedAt()
