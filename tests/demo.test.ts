@@ -53,6 +53,23 @@ describe("resetDemo", () => {
     expect(rows.filter((r) => r.status === "cancelled")).toHaveLength(1);
   });
 
+  it("keeps a demo slot that sits on a demo time as a regular slot", async () => {
+    const first = demoSlots(NOW)[0]!; // day 0, 10:00 KST: also a seed-booking time
+    await t.db.query("insert into slots (starts_at, ends_at, source) values ($1, $2, 'demo')", [first.startsAt, first.endsAt]);
+    expect((await resetDemo(t.db, NOW)).seedBookings).toBe(5);
+
+    const slot = (await t.db.query<{ source: string }>("select source from slots where starts_at = $1", [first.startsAt])).rows;
+    expect(slot).toEqual([{ source: "admin" }]);
+    expect((await t.db.query("select count(*)::int as n from slots where source = 'demo'")).rows[0]).toEqual({ n: 0 });
+    const { rows } = await t.db.query<{ slot_id: number; status: string; cancelled_at: Date | null }>(
+      "select slot_id, status, cancelled_at from bookings where source = 'seed'",
+    );
+    expect(new Set(rows.map((r) => r.slot_id)).size).toBe(5);
+    const cancelled = rows.filter((r) => r.status === "cancelled");
+    expect(cancelled).toHaveLength(1);
+    expect(cancelled[0]!.cancelled_at).not.toBeNull();
+  });
+
   it("is idempotent", async () => {
     await resetDemo(t.db, NOW);
     const second = await resetDemo(t.db, NOW);
