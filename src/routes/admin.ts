@@ -1,6 +1,6 @@
 import { Router } from "express";
 import { z } from "zod";
-import { login, requireAdmin } from "../auth.ts";
+import { login, requireAdmin, type SupabaseAuth } from "../auth.ts";
 import { toBooking, type BookingRow } from "../bookings.ts";
 import type { Db } from "../db.ts";
 import { HttpError } from "../errors.ts";
@@ -37,7 +37,7 @@ function decodeCursor(cursor: string) {
   throw new HttpError(400, "INVALID_CURSOR", "cursor 값이 올바르지 않습니다.");
 }
 
-export function adminRoutes(db: Db, jwtSecret: string, now: () => Date) {
+export function adminRoutes(db: Db, jwtSecret: string, now: () => Date, supabase?: SupabaseAuth) {
   const router = Router();
 
   router.post("/login", async (req, res) => {
@@ -45,7 +45,7 @@ export function adminRoutes(db: Db, jwtSecret: string, now: () => Date) {
     res.json({ token: await login(db, jwtSecret, email, password) });
   });
 
-  router.use(requireAdmin(jwtSecret));
+  router.use(requireAdmin(jwtSecret, supabase));
 
   // What the proxies in front of the app send, so TRUST_PROXY can be set from evidence:
   // the rate limiter keys on req.ip, which must be the client's address, not a proxy's.

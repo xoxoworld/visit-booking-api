@@ -1,5 +1,6 @@
 import express from "express";
 import { cors } from "./cors.ts";
+import type { SupabaseAuth } from "./auth.ts";
 import type { Db } from "./db.ts";
 import { errorHandler, notFound } from "./errors.ts";
 import { rateLimit, type RateLimitOptions } from "./rateLimit.ts";
@@ -9,6 +10,8 @@ import { publicRoutes } from "./routes/public.ts";
 export type AppOptions = {
   db: Db;
   jwtSecret: string;
+  /** Also accept Supabase login tokens (jayeon-platform admins). Omitted: only the API's own admin login works. */
+  supabase?: SupabaseAuth;
   now?: () => Date;
   rateLimit?: RateLimitOptions;
   /** Number of proxies in front of the app, so req.ip is the client's address. */
@@ -21,6 +24,7 @@ export type AppOptions = {
 export function createApp({
   db,
   jwtSecret,
+  supabase,
   now = () => new Date(),
   rateLimit: limits,
   trustProxy = 0,
@@ -37,7 +41,7 @@ export function createApp({
     res.json({ ok: true });
   });
   app.use(publicRoutes(db, now, rateLimit(limits ?? { windowMs: 60_000, max: 10 })));
-  app.use("/admin", adminRoutes(db, jwtSecret, now));
+  app.use("/admin", adminRoutes(db, jwtSecret, now, supabase));
 
   app.use(notFound);
   app.use(errorHandler(log));
