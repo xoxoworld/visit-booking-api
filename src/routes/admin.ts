@@ -58,6 +58,7 @@ export function adminRoutes(db: Db, jwtSecret: string, now: () => Date, supabase
   // What the proxies in front of the app send, so TRUST_PROXY can be set from evidence:
   // the rate limiter keys on req.ip, which must be the client's address, not a proxy's.
   router.get("/request-info", (req, res) => {
+    if (actorOf(res).role === "demo") throw new HttpError(403, "FORBIDDEN", "권한이 없습니다.");
     const header = (name: string) => req.get(name) ?? null;
     res.json({
       ip: req.ip,

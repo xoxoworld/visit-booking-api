@@ -75,12 +75,12 @@ export async function supabaseKeys() {
   const auth: SupabaseAuth = { issuer: SUPABASE_ISSUER, jwks: createLocalJWKSet({ keys: [jwk] }) };
   return {
     auth,
-    sign: (claims: Record<string, unknown>, opts: { exp?: string; issuer?: string } = {}) =>
+    sign: (claims: Record<string, unknown>, opts: { exp?: string; issuer?: string; audience?: string } = {}) =>
       new SignJWT(claims)
         .setProtectedHeader({ alg: "ES256" })
         .setSubject(typeof claims.sub === "string" ? claims.sub : crypto.randomUUID())
         .setIssuer(opts.issuer ?? SUPABASE_ISSUER)
-        .setAudience("authenticated")
+        .setAudience(opts.audience ?? "authenticated")
         .setIssuedAt()
         .setExpirationTime(opts.exp ?? "1h")
         .sign(privateKey),
