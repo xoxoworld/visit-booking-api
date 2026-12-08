@@ -31,7 +31,7 @@ function fakeSender(result: SendResult | ((call: number) => SendResult) = { ok: 
 }
 
 /** A sender that blocks until `release()`; `entered` resolves on the first call. */
-function gatedSender() {
+function gatedSender(result?: SendResult) {
   const calls: NotificationBooking[] = [];
   let release!: () => void;
   let entered!: () => void;
@@ -41,7 +41,7 @@ function gatedSender() {
     calls.push(b);
     entered();
     await gate;
-    return { ok: true, id: `email-${b.id}` };
+    return result ?? { ok: true, id: `email-${b.id}` };
   };
   return { calls, send, release, entered: enteredP };
 }
@@ -231,6 +231,33 @@ describe("processOutbox", () => {
     expect(g.calls).toHaveLength(1);
     expect(results.reduce((n, r) => n + r.sent, 0)).toBe(1);
     expect(await row(id)).toMatchObject({ status: "sent", attempts: 1 });
+  });
+
+  it("ignores a late write after its lock expired and another run re-claimed the row", async () => {
+    const lateResults: SendResult[] = [
+      { ok: false, retry: true, error: "TIMEOUT" },
+      { ok: false, retry: false, error: "422 validation_error" },
+      { ok: true, id: "re_late" },
+    ];
+    for (const [i, late] of lateResults.entries()) {
+      const id = await newBooking(40 + i);
+      // Run A claims at NOW and its send stalls past the 2-minute lock.
+      const a = gatedSender(late);
+      const runA = run(a.send, NOW);
+      await a.entered;
+
+      // Run B re-claims the expired lock and delivers.
+      const b = fakeSender({ ok: true, id: "re_b" });
+      const reclaimAt = at(2 * MIN + 1000);
+      expect(await run(b.send, reclaimAt)).toEqual({ sent: 1, retried: 0, failed: 0, skipped: 0 });
+
+      // A's late outcome is not written and not counted.
+      a.release();
+      expect(await runA).toEqual({ sent: 0, retried: 0, failed: 0, skipped: 0 });
+      const r = await row(id);
+      expect(r).toMatchObject({ status: "sent", attempts: 2, provider_id: "re_b", last_error: null, locked_until: null });
+      expect(iso(r.sent_at)).toBe(reclaimAt.toISOString());
+    }
   });
 
   it("claims at most `batch` rows per run, oldest first", async () => {
