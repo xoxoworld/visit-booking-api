@@ -199,7 +199,8 @@ export function adminRoutes(
     const { rows } = await db.query<{ sent: number; pending: number; sending: number; failed: number; skipped: number }>(
       `select
          count(*) filter (where n.status = 'sent' and n.sent_at >= $1::timestamptz and n.sent_at < $2::timestamptz)::int as sent,
-         count(*) filter (where n.status in ('pending', 'sending') and n.created_at >= $1::timestamptz and n.created_at < $2::timestamptz)::int as pending,
+         -- Waiting is a current state, not a daily total: a notification still retrying since yesterday is waiting now.
+         count(*) filter (where n.status in ('pending', 'sending'))::int as pending,
          count(*) filter (where n.status = 'sending')::int as sending,
          count(*) filter (where n.status = 'failed' and n.created_at >= $1::timestamptz and n.created_at < $2::timestamptz)::int as failed,
          count(*) filter (where n.status = 'skipped' and n.created_at >= $1::timestamptz and n.created_at < $2::timestamptz)::int as skipped
