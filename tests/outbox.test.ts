@@ -10,6 +10,7 @@ type NotificationRow = {
   attempts: number;
   next_attempt_at: Date;
   locked_until: Date | null;
+  claim_token: string | null;
   last_error: string | null;
   provider_id: string | null;
   sent_at: Date | null;
@@ -271,6 +272,27 @@ describe("processOutbox", () => {
       expect(r).toMatchObject({ status: "sent", attempts: 2, provider_id: "re_b", last_error: null, locked_until: null });
       expect(iso(r.sent_at)).toBe(reclaimAt.toISOString());
     }
+  });
+
+  it("ignores a late write when a re-claim happens to set the same lock time", async () => {
+    const id = await newBooking();
+    const a = gatedSender({ ok: true, id: "re_late" });
+    const runA = run(a.send, NOW);
+    await a.entered;
+
+    // Another run takes the row over with the same lock time (e.g. timestamps truncated to the second).
+    // Only the claim token changes, so A must still be recognised as a late writer.
+    await t.db.query("update notifications set claim_token = '00000000-0000-4000-8000-000000000000' where booking_id = $1", [id]);
+
+    a.release();
+    expect(await runA).toEqual({ sent: 0, retried: 0, failed: 0, skipped: 0 });
+    expect(await row(id)).toMatchObject({ status: "sending", provider_id: null });
+  });
+
+  it("clears the claim token when a run finishes", async () => {
+    const id = await newBooking();
+    await run(fakeSender().send);
+    expect(await row(id)).toMatchObject({ status: "sent", claim_token: null });
   });
 
   it("claims at most `batch` rows per run, oldest first", async () => {

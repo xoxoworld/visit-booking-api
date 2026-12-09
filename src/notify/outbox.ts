@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { Db } from "../db.ts";
 import type { NotificationBooking, Sender } from "./mail.ts";
 
@@ -31,7 +32,8 @@ type Claimed = {
  * One statement: lock due public rows (skipping rows another run holds), mark them `sending` for 2 minutes and
  * count the attempt. A row whose lock is live is not due, so overlapping runs never claim the same row.
  * The attempt count stops at MAX_ATTEMPTS; `prior_attempts` tells a row that had already used them all.
- * $4 is `now + LOCK_MS`; the final write matches on it, so it doubles as this claim's token.
+ * $4 is `now + LOCK_MS`. $5 is a random token for this run; the final write matches on it, so a run whose lock
+ * expired and was re-claimed can never write, even if the new lock time happened to equal the old one.
  */
 const CLAIM_SQL = `
   with due as (
@@ -48,7 +50,8 @@ const CLAIM_SQL = `
   update notifications n
      set status = 'sending',
          attempts = least(n.attempts + 1, $3::int),
-         locked_until = $4::timestamptz
+         locked_until = $4::timestamptz,
+         claim_token = $5::uuid
     from due
     join bookings b on b.id = due.booking_id
     join slots s on s.id = b.slot_id
@@ -82,21 +85,21 @@ type Finish = {
 };
 
 /**
- * Writes the outcome only while this run still holds the claim (`sending` with the lock it set). If the lock
+ * Writes the outcome only while this run still holds the claim (`sending` with the token it set). If the lock
  * expired and another run re-claimed the row, this write is a late writer and does nothing. Returns whether it applied.
  */
-async function finish(db: Db, bookingId: number, lockedUntil: string, f: Finish) {
+async function finish(db: Db, bookingId: number, claimToken: string, f: Finish) {
   const { rows } = await db.query(
     `update notifications
-        set status = $3, last_error = $4, locked_until = null,
+        set status = $3, last_error = $4, locked_until = null, claim_token = null,
             provider_id = coalesce($5, provider_id),
             sent_at = coalesce($6::timestamptz, sent_at),
             next_attempt_at = coalesce($7::timestamptz, next_attempt_at)
-      where booking_id = $1 and status = 'sending' and locked_until = $2::timestamptz
+      where booking_id = $1 and status = 'sending' and claim_token = $2::uuid
       returning 1`,
     [
       bookingId,
-      lockedUntil,
+      claimToken,
       f.status,
       f.lastError,
       f.providerId ?? null,
@@ -117,15 +120,22 @@ export async function processOutbox(
   const { now, dailyCap } = opts;
   const result = { sent: 0, retried: 0, failed: 0, skipped: 0 };
   const lockedUntil = new Date(now.getTime() + LOCK_MS).toISOString();
+  const claimToken = randomUUID();
   const claimed = (
-    await db.query<Claimed>(CLAIM_SQL, [now.toISOString(), opts.batch ?? DEFAULT_BATCH, MAX_ATTEMPTS, lockedUntil])
+    await db.query<Claimed>(CLAIM_SQL, [
+      now.toISOString(),
+      opts.batch ?? DEFAULT_BATCH,
+      MAX_ATTEMPTS,
+      lockedUntil,
+      claimToken,
+    ])
   ).rows.sort((a, b) => Number(a.id) - Number(b.id));
   const batchIds = claimed.map((r) => r.booking_id);
   const [dayStart, dayEnd] = kstDay(now);
 
   for (const r of claimed) {
     const done = async (outcome: Outcome, f: Finish) => {
-      if (await finish(db, r.booking_id, lockedUntil, f)) result[outcome]++;
+      if (await finish(db, r.booking_id, claimToken, f)) result[outcome]++;
     };
     if (r.prior_attempts >= MAX_ATTEMPTS) {
       await done("failed", { status: "failed", lastError: r.last_error ? `MAX_ATTEMPTS (${r.last_error})` : "MAX_ATTEMPTS" });
