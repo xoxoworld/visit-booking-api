@@ -32,7 +32,7 @@
 | `POST` | `/admin/slots` | 방문 시간 일괄 등록 (이미 있는 시작 시각은 건너뜀, 지난 시간은 422) | Bearer |
 | `DELETE` | `/admin/slots/:id` | 방문 시간 삭제 (예약 기록이 있으면 409) | Bearer |
 | `GET` | `/admin/bookings?status&limit&cursor` | 예약 목록, 최신순. 각 항목에 알림 상태 `notification: { status, attempts, lastError, sentAt } | null` 포함 | Bearer |
-| `GET` | `/admin/notifications/summary` | 알림 켜짐 여부, 하루 한도, 오늘(KST) 보냄 · 대기 · 실패 · 건너뜀 건수, 남은 한도 (고객 예약만 셈, `demo` 역할도 조회 가능) | Bearer |
+| `GET` | `/admin/notifications/summary` | 알림 켜짐 여부, 하루 한도, 오늘(KST) 보냄 · 실패 · 건너뜀 건수, 지금 대기 중인 건수(어제 만들어져 아직 재시도 중인 알림 포함), 남은 한도 (고객 예약만 셈, `demo` 역할도 조회 가능) | Bearer |
 | `POST` | `/admin/bookings/:id/cancel` | 예약 취소 | Bearer |
 | `GET` | `/health` | 상태 확인 | – |
 
@@ -157,7 +157,7 @@ erDiagram
 | 서버 | Node.js 24, Express 5 (async 에러 자동 전달), TypeScript (strict) |
 | DB | PostgreSQL (`pg`), 로컬 · 테스트는 [PGlite](https://pglite.dev) (WASM으로 프로세스 안에서 도는 실제 Postgres) |
 | 검증 · 인증 | Zod 4, jose (JWT), bcryptjs |
-| 테스트 | Vitest + Supertest — HTTP 요청부터 DB까지 실제로 거치는 테스트 111개 |
+| 테스트 | Vitest + Supertest — HTTP 요청부터 DB까지 실제로 거치는 테스트 115개 |
 | CI | GitHub Actions — 같은 테스트를 PGlite와 **PostgreSQL 17 서버**에서 각각 실행 |
 
 ## 로컬 실행

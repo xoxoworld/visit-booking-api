@@ -77,6 +77,16 @@ describe("GET /admin/notifications/summary", () => {
     });
   });
 
+  it("counts every waiting notification as pending, even one created before today", async () => {
+    const ids = [] as number[];
+    for (let i = 1; i <= 3; i++) ids.push(await publicBooking(i * 2));
+    await setNotification(ids[0]!, "pending", YESTERDAY_KST); // still retrying since yesterday
+    await setNotification(ids[1]!, "sending", YESTERDAY_KST);
+    await setNotification(ids[2]!, "failed", YESTERDAY_KST); // yesterday's failure is not today's
+    const res = await t.api().get("/admin/notifications/summary").auth(token, bearer).expect(200);
+    expect(res.body.today).toEqual({ sent: 0, pending: 2, failed: 0, skipped: 0 });
+  });
+
   it("never reports a negative remainder", async () => {
     for (let i = 1; i <= 7; i++) {
       await setNotification(await publicBooking(i * 2), "sent", TODAY_KST, { sentAt: TODAY_KST });
