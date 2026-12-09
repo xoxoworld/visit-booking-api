@@ -75,7 +75,7 @@ Idempotency-Key: 7f9c2a40-...
 
 고객이 예약하면 관리자에게 메일 한 통을 보냅니다([Resend](https://resend.com)). 메일 발송이 실패해도 예약은 성공해야 하므로, 예약과 **같은 문장**에서 알림 행(`notifications`, 아웃박스)을 함께 저장하고 발송은 따로 처리합니다.
 
-- **발송**: 예약 직후 바로 한 번 시도하고, 서버가 깨어 있는 동안 60초마다 밀린 알림을 다시 처리합니다. 여러 인스턴스가 같은 행을 집지 않도록 `for update skip locked`로 잠급니다.
+- **발송**: 예약 직후 바로 한 번 시도하고, 서버가 깨어 있는 동안 60초마다 밀린 알림을 다시 처리합니다. 여러 인스턴스가 같은 행을 집지 않도록 `for update skip locked`로 잠급니다. 점유할 때마다 무작위 토큰(`claim_token`, uuid)을 남기고 결과는 그 토큰이 맞을 때만 기록해서, 잠금이 만료된 뒤 늦게 끝난 실행이 다른 실행의 결과를 덮어쓰지 못합니다.
 - **재시도**: 429 · 5xx · 409 · 네트워크 오류 · 타임아웃이면 1분 · 5분 · 30분 · 2시간 간격으로 다시 보내고(최대 5번), 400 · 401 · 403 · 422 같은 요청 오류는 바로 `failed`로 남깁니다. 알림마다 같은 `Idempotency-Key`(`booking-notification-<예약 id>-<알림 생성 시각>`)를 보내서, 응답만 놓친 경우에도 메일이 두 번 가지 않습니다. 예약 id가 DB마다 겹칠 수 있어 생성 시각을 키에 넣었습니다. 5번을 다 쓰고 `failed`가 되면 마지막 오류를 `MAX_ATTEMPTS (…)` 형태로 함께 남깁니다.
 - **하루 한도**: 기본 50통(KST 기준 하루). 한도를 넘으면 미루지 않고 `skipped`로 기록합니다. 예약 폭주가 메일 폭주로 이어지지 않게 하려는 것입니다.
 - **건너뜀**: 보내기 전에 이미 취소된 예약, 24시간이 지난 오래된 알림은 `skipped`로 둡니다.
@@ -157,7 +157,7 @@ erDiagram
 | 서버 | Node.js 24, Express 5 (async 에러 자동 전달), TypeScript (strict) |
 | DB | PostgreSQL (`pg`), 로컬 · 테스트는 [PGlite](https://pglite.dev) (WASM으로 프로세스 안에서 도는 실제 Postgres) |
 | 검증 · 인증 | Zod 4, jose (JWT), bcryptjs |
-| 테스트 | Vitest + Supertest — HTTP 요청부터 DB까지 실제로 거치는 테스트 115개 |
+| 테스트 | Vitest + Supertest — HTTP 요청부터 DB까지 실제로 거치는 테스트 117개 |
 | CI | GitHub Actions — 같은 테스트를 PGlite와 **PostgreSQL 17 서버**에서 각각 실행 |
 
 ## 로컬 실행
