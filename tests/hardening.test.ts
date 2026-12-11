@@ -26,7 +26,7 @@ describe("hardening", () => {
       exec: () => Promise.resolve(),
       close: () => Promise.resolve(),
     };
-    const app = createApp({ db: broken, jwtSecret: JWT_SECRET, log: () => {} });
+    const app = createApp({ db: broken, jwtSecret: JWT_SECRET });
     const res = await request(app).post("/bookings").send(booking(1)).expect(500);
     expect(res.body).toEqual({ error: { code: "INTERNAL", message: "서버 오류가 발생했습니다." } });
   });

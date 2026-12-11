@@ -3,6 +3,7 @@ import { cors } from "./cors.ts";
 import type { SupabaseAuth } from "./auth.ts";
 import type { Db } from "./db.ts";
 import { errorHandler, notFound } from "./errors.ts";
+import { reqLog, requestLogging, silentLogger, type Logger } from "./log.ts";
 import { rateLimit, type RateLimitOptions } from "./rateLimit.ts";
 import { adminRoutes } from "./routes/admin.ts";
 import { publicRoutes } from "./routes/public.ts";
@@ -22,7 +23,8 @@ export type AppOptions = {
   notifier?: { kick(): void };
   /** Notification settings, for the admin summary. */
   notify?: { enabled: boolean; dailyCap: number };
-  log?: (err: unknown) => void;
+  /** Structured logger (access lines, errors). Omitted: silent, which keeps tests quiet. */
+  logger?: Logger;
 };
 
 export function createApp({
@@ -35,21 +37,32 @@ export function createApp({
   corsOrigins = [],
   notifier,
   notify,
-  log,
+  logger = silentLogger,
 }: AppOptions) {
   const app = express();
   app.disable("x-powered-by");
   app.set("trust proxy", trustProxy);
+  app.use(requestLogging(logger));
   app.use(cors(corsOrigins));
   app.use(express.json({ limit: "10kb" }));
 
   app.get("/health", (_req, res) => {
     res.json({ ok: true });
   });
+  // Readiness: the process is up AND the database answers. Used by the uptime check.
+  app.get("/health/ready", async (_req, res) => {
+    try {
+      await db.query("select 1");
+      res.json({ ok: true, db: "ok" });
+    } catch (err) {
+      reqLog(res.locals).error("readiness check failed", { err });
+      res.status(503).json({ ok: false, db: "down" });
+    }
+  });
   app.use(publicRoutes(db, now, rateLimit(limits ?? { windowMs: 60_000, max: 10 }), notifier));
   app.use("/admin", adminRoutes(db, jwtSecret, now, supabase, notify));
 
   app.use(notFound);
-  app.use(errorHandler(log));
+  app.use(errorHandler);
   return app;
 }
