@@ -34,7 +34,8 @@
 | `GET` | `/admin/bookings?status&limit&cursor` | 예약 목록, 최신순. 각 항목에 알림 상태 `notification: { status, attempts, lastError, sentAt } | null` 포함 | Bearer |
 | `GET` | `/admin/notifications/summary` | 알림 켜짐 여부, 하루 한도, 오늘(KST) 보냄 · 실패 · 건너뜀 건수, 지금 대기 중인 건수(어제 만들어져 아직 재시도 중인 알림 포함), 남은 한도 (고객 예약만 셈, `demo` 역할도 조회 가능) | Bearer |
 | `POST` | `/admin/bookings/:id/cancel` | 예약 취소 | Bearer |
-| `GET` | `/health` | 상태 확인 | – |
+| `GET` | `/health` | 프로세스 상태 확인 | – |
+| `GET` | `/health/ready` | DB까지 응답하는지 확인 (`select 1`). 실패하면 503 `{ ok: false, db: "down" }` | – |
 
 <details>
 <summary>요청 · 응답 예시</summary>
@@ -194,7 +195,7 @@ npm run dev                     # http://localhost:3000
 | 언제 | 무엇을 |
 | --- | --- |
 | 매일 04:00 KST | `npm run reset-demo` — 예약을 모두 지우고 지난 시간과 데모 계정이 추가한 시간(`source = 'demo'`)을 정리한 뒤, 오늘부터 14일치 방문 시간을 채우고 **시드 예약 5건**(1건은 취소 상태, 전화번호 `010-0000-0001`~`0005`)과 예시 알림 5건을 다시 만듦. 삭제(예약 · 시간, 한 문장) → 시간 채우기 → 시드 예약 삽입 → 시드 알림 삽입의 네 문장으로 나뉘어 있음. 같은 문장 안의 CTE는 한 스냅샷을 보므로, 삭제와 채우기를 합치면 데모 계정이 만든 시간이 같은 시각에 있을 때 채우기가 충돌로 건너뛰고 삭제만 되어 시간이 사라짐. 중간에 실패하면 다시 실행해 같은 결과를 얻음 |
-| 08:00–21:50 KST, 10분마다 | `/health` 호출로 서버를 깨워 둠 (낮 시간 콜드 스타트 방지) |
+| 08:00–21:50 KST, 10분마다 | `/health/ready` 호출로 서버를 깨워 두면서 DB 연결까지 확인하고, jayeon-platform 메인도 함께 확인. 하나라도 실패하면 워크플로가 실패해 GitHub가 메일로 알림 (낮 시간 콜드 스타트 방지 겸 가동 확인) |
 | 수동 | Actions 탭 → Demo → Run workflow (초기화) |
 
 - 저장소 비밀값: `DATABASE_URL`(Neon).
@@ -215,6 +216,19 @@ X-Forwarded-For: <클라이언트>, <Cloudflare, 요청마다 다름>, <Render 1
 
 → 앞단 프록시가 3개이므로 `TRUST_PROXY=3`. 위조 값은 신뢰 범위 밖이라 무시됩니다. 이 체인을 [`tests/proxy.test.ts`](tests/proxy.test.ts)에 그대로 옮겨 "프록시 주소가 바뀌어도 같은 사람", "위조로 우회 불가", "다른 사람은 따로 셈"을 고정했습니다.
 </details>
+
+## 로그와 요청 ID
+
+장애가 났을 때 "어떤 요청이 어디서 실패했는지"를 Render 로그에서 바로 찾을 수 있게 했습니다. 외부 라이브러리 없이 [`src/log.ts`](src/log.ts) 하나로 처리합니다.
+
+- **요청 ID**: 모든 응답에 `X-Request-Id`를 붙입니다. 들어온 값이 형식(영문 · 숫자 · `._-`, 64자 이하)에 맞으면 그대로 쓰고, 아니면 새 UUID를 만듭니다. jayeon-platform 관리자 화면이 자기 요청 ID를 보내므로, Vercel 로그와 Render 로그에서 같은 ID로 한 요청을 이어서 찾을 수 있습니다.
+- **구조화 로그**: 한 줄에 JSON 하나. 요청마다 `{ time, level, msg: "request", requestId, method, path, status, durationMs }`를 남기고(4xx는 warn, 5xx는 error), 쿼리 문자열은 남기지 않습니다. 예상하지 못한 오류는 같은 요청 ID로 `unhandled error`와 오류 내용(메시지 · 스택 · 코드)을 남기고, 응답은 그대로 일반 메시지만 돌려줍니다.
+- **남기지 않는 것**: `/health` · `/health/ready`(10분마다 호출되어 로그만 채움), 요청 본문(이름 · 전화번호 같은 개인정보).
+- 순환 참조나 bigint가 있어도 로그 호출이 예외를 던지지 않습니다. 테스트: [`tests/observability.test.ts`](tests/observability.test.ts)
+
+```json
+{"time":"2026-12-11T06:40:12.031Z","level":"info","msg":"request","requestId":"jy-3f2a…","method":"GET","path":"/admin/bookings","status":200,"durationMs":41.7}
+```
 
 ## 테스트가 진짜 실패를 잡는지 확인한 방법
 

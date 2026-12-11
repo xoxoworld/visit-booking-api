@@ -2,10 +2,12 @@ import { createRemoteJWKSet } from "jose";
 import { createApp } from "./app.ts";
 import { loadConfig } from "./config.ts";
 import { migrate, openDb } from "./db.ts";
+import { jsonLogger } from "./log.ts";
 import { resendSender } from "./notify/mail.ts";
 import { createNotifier } from "./notify/outbox.ts";
 
 const config = loadConfig();
+const logger = jsonLogger();
 const db = await openDb(config.databaseUrl, config.dataDir);
 await migrate(db);
 
@@ -16,8 +18,8 @@ const supabase = supabaseUrl
       jwks: createRemoteJWKSet(new URL(`${supabaseUrl}/auth/v1/.well-known/jwks.json`)),
     }
   : undefined;
-const notifier = notify ? createNotifier({ db, send: resendSender(notify), dailyCap: notify.dailyCap }) : undefined;
-console.log(notify ? "notifications: on" : "notifications: off (RESEND_API_KEY / NOTIFY_TO not set)");
+const notifier = notify ? createNotifier({ db, send: resendSender(notify), dailyCap: notify.dailyCap, log: (err) => logger.error("notifier run failed", { err }) }) : undefined;
+logger.info(notify ? "notifications on" : "notifications off (RESEND_API_KEY / NOTIFY_TO not set)");
 const app = createApp({
   db,
   jwtSecret,
@@ -28,7 +30,7 @@ const app = createApp({
   notify: { enabled: !!notify, dailyCap: notify?.dailyCap ?? 50 },
 });
 const server = app.listen(config.port, () => {
-  console.log(`visit-booking-api on http://localhost:${config.port} (${config.databaseUrl ? "postgres" : "pglite"})`);
+  logger.info("listening", { port: config.port, db: config.databaseUrl ? "postgres" : "pglite" });
 });
 notifier?.start();
 

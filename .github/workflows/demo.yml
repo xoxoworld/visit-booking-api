@@ -32,4 +32,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       # A cold start takes about a minute; --max-time leaves room for it.
-      - run: curl -fsS --max-time 90 https://visit-booking-api-dwxh.onrender.com/health
+      # /health/ready also checks the database, so a Neon outage fails this job and GitHub emails the owner.
+      - name: API (process + database)
+        run: curl -fsS --max-time 90 https://visit-booking-api-dwxh.onrender.com/health/ready
+      - name: jayeon-platform home
+        run: curl -fsS --max-time 30 -o /dev/null https://jayeon-platform.vercel.app/

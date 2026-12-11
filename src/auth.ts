@@ -3,6 +3,7 @@ import type { RequestHandler, Response } from "express";
 import { decodeProtectedHeader, errors, jwtVerify, SignJWT, type JWTVerifyGetKey } from "jose";
 import type { Db } from "./db.ts";
 import { HttpError } from "./errors.ts";
+import { reqLog } from "./log.ts";
 
 const encoder = new TextEncoder();
 // Compared against when the email is unknown, so both failures take the same time.
@@ -77,7 +78,7 @@ export function requireAdmin(secret: string, supabase?: SupabaseAuth): RequestHa
       }
     } catch (err) {
       if (alg === "ES256" && keyServerFailure(err)) {
-        console.error("Supabase key server unavailable:", err);
+        reqLog(res.locals).error("supabase key server unavailable", { err });
         return next(new HttpError(503, "AUTH_UNAVAILABLE", "인증 서버에 연결하지 못했습니다. 잠시 후 다시 시도해 주세요."));
       }
       return next(unauthorized());
