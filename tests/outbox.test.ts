@@ -335,7 +335,7 @@ describe("createNotifier", () => {
   it("stop waits for the running batch", async () => {
     const id = await newBooking();
     const g = gatedSender();
-    const notifier = createNotifier({ db: t.db, send: g.send, now: () => NOW, dailyCap: 50, intervalMs: 3_600_000 });
+    const notifier = createNotifier({ db: t.db, send: g.send, now: () => NOW, dailyCap: 50 });
     notifier.start();
     await g.entered;
 
@@ -368,5 +368,131 @@ describe("createNotifier", () => {
     const loud = createNotifier({ db: broken, send: fakeSender().send, now: () => NOW, dailyCap: 50, log: () => { throw new Error("log"); } });
     expect(() => loud.kick()).not.toThrow();
     await expect(loud.stop()).resolves.toBeUndefined();
+  });
+});
+
+describe("createNotifier wake-up timer", () => {
+  const t = useTestApp();
+
+  const newBooking = async (hoursFromNow = 24) => {
+    const slotId = await t.addSlot(hoursFromNow);
+    return (await t.api().post("/bookings").send(booking(slotId)).expect(201)).body.id as number;
+  };
+
+  const status = async (id: number) =>
+    (await t.db.query<{ status: string }>("select status from notifications where booking_id = $1", [id])).rows[0]!.status;
+
+  /** Records the one-shot timers the notifier sets instead of scheduling them. */
+  const fakeTimers = () => {
+    const set: number[] = [];
+    let cleared = 0;
+    let pending: (() => void) | undefined;
+    return {
+      set,
+      cleared: () => cleared,
+      fire: () => pending?.(),
+      timers: {
+        set: (fn: () => void, ms: number) => {
+          set.push(ms);
+          pending = fn;
+          return set.length;
+        },
+        clear: () => {
+          cleared++;
+        },
+      },
+    };
+  };
+
+  it("sets no timer when nothing is waiting, so an idle server stops querying the database", async () => {
+    const ft = fakeTimers();
+    const notifier = createNotifier({ db: t.db, send: fakeSender().send, now: () => NOW, dailyCap: 50, timers: ft.timers });
+    notifier.start();
+    await notifier.stop();
+    expect(ft.set).toEqual([]);
+  });
+
+  it("sends a new booking and then sets no timer", async () => {
+    const id = await newBooking();
+    const ft = fakeTimers();
+    const notifier = createNotifier({ db: t.db, send: fakeSender().send, now: () => NOW, dailyCap: 50, timers: ft.timers });
+    notifier.kick();
+    await notifier.stop();
+    expect(await status(id)).toBe("sent");
+    expect(ft.set).toEqual([]);
+  });
+
+  it("wakes up exactly when a retry is due, and sends it then", async () => {
+    const id = await newBooking();
+    const ft = fakeTimers();
+    let clock = NOW;
+    const s = fakeSender((call) => (call === 1 ? { ok: false, retry: true, error: "HTTP_503" } : { ok: true, id: "email-2" }));
+    const notifier = createNotifier({ db: t.db, send: s.send, now: () => clock, dailyCap: 50, timers: ft.timers });
+    notifier.kick();
+    await notifier.stop();
+    expect(ft.set).toEqual([RETRY_DELAYS_MS[0]]);
+
+    clock = at(RETRY_DELAYS_MS[0]!);
+    ft.fire();
+    await notifier.stop();
+    expect(s.calls).toHaveLength(2);
+    expect(await status(id)).toBe("sent");
+    expect(ft.set).toHaveLength(1); // nothing left, no new timer
+  });
+
+  it("wakes up when another run's lock expires", async () => {
+    const id = await newBooking();
+    await t.db.query("update notifications set status = 'sending', locked_until = $2 where booking_id = $1", [id, at(2 * MIN)]);
+    const ft = fakeTimers();
+    const notifier = createNotifier({ db: t.db, send: fakeSender().send, now: () => NOW, dailyCap: 50, timers: ft.timers });
+    notifier.kick();
+    await notifier.stop();
+    expect(ft.set).toEqual([2 * MIN]);
+  });
+
+  it("waits at least a second, even for work that is already due", async () => {
+    const id = await newBooking();
+    await t.db.query("update notifications set status = 'sending', locked_until = $2 where booking_id = $1", [id, at(100)]);
+    const ft = fakeTimers();
+    const notifier = createNotifier({ db: t.db, send: fakeSender().send, now: () => NOW, dailyCap: 50, timers: ft.timers });
+    notifier.kick();
+    await notifier.stop();
+    expect(ft.set).toEqual([1_000]);
+  });
+
+  it("ignores seed notifications when deciding when to wake", async () => {
+    const id = await newBooking();
+    await t.db.query("update bookings set source = 'seed' where id = $1", [id]);
+    const ft = fakeTimers();
+    const notifier = createNotifier({ db: t.db, send: fakeSender().send, now: () => NOW, dailyCap: 50, timers: ft.timers });
+    notifier.kick();
+    await notifier.stop();
+    expect(ft.set).toEqual([]);
+    expect(await status(id)).toBe("pending");
+  });
+
+  it("retries after a minute when the database fails", async () => {
+    const boom = new Error("db down");
+    const broken: Db = { query: () => Promise.reject(boom), exec: () => Promise.reject(boom), close: () => Promise.resolve() };
+    const ft = fakeTimers();
+    const notifier = createNotifier({ db: broken, send: fakeSender().send, now: () => NOW, dailyCap: 50, log: () => {}, timers: ft.timers });
+    notifier.kick();
+    await notifier.stop();
+    expect(ft.set).toEqual([MIN]);
+  });
+
+  it("stop clears a pending wake-up, and a late run after stop sets none", async () => {
+    await newBooking();
+    const ft = fakeTimers();
+    const send = fakeSender({ ok: false, retry: true, error: "HTTP_503" }).send;
+    const notifier = createNotifier({ db: t.db, send, now: () => NOW, dailyCap: 50, timers: ft.timers });
+    notifier.kick();
+    await notifier.stop();
+    expect(ft.set).toEqual([RETRY_DELAYS_MS[0]]);
+    expect(ft.cleared()).toBeGreaterThan(0);
+
+    ft.fire();
+    await notifier.stop();
+    expect(ft.set).toHaveLength(1);
   });
 });

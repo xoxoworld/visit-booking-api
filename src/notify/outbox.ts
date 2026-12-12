@@ -10,7 +10,8 @@ const DAY = 86_400_000;
 const KST_OFFSET = 9 * 3_600_000;
 const STALE_MS = DAY;
 const DEFAULT_BATCH = 5;
-const DEFAULT_INTERVAL_MS = 60_000;
+const ERROR_RETRY_MS = 60_000;
+const MIN_WAKE_MS = 1_000;
 const LOCK_MS = 120_000;
 
 type Claimed = {
@@ -69,6 +70,16 @@ const USED_TODAY_SQL = `
        or (n.status = 'sending' and n.booking_id <> all($3::int[])
            and n.locked_until - interval '2 minutes' >= $1::timestamptz
            and n.locked_until - interval '2 minutes' < $2::timestamptz))`;
+
+/**
+ * When the next public row becomes claimable: a pending row's retry time or a live lock's expiry. Null when nothing
+ * is waiting, so the notifier sets no timer and an idle server leaves the database alone (Neon can scale to zero).
+ */
+const NEXT_WAKE_SQL = `
+  select min(case when n.status = 'pending' then n.next_attempt_at else n.locked_until end) as at
+    from notifications n
+    join bookings b on b.id = n.booking_id
+   where b.source = 'public' and n.status in ('pending', 'sending')`;
 
 /** [start, end) of the KST calendar day containing `now`, as UTC instants. */
 export function kstDay(now: Date): [Date, Date] {
@@ -184,29 +195,58 @@ export function createNotifier(opts: {
   send: Sender;
   now?: () => Date;
   dailyCap: number;
-  intervalMs?: number;
   log?: (err: unknown) => void;
+  /** Injected in tests; defaults to setTimeout / clearTimeout. */
+  timers?: { set(fn: () => void, ms: number): unknown; clear(handle: unknown): void };
 }): { kick(): void; start(): void; stop(): Promise<void> } {
   const now = opts.now ?? (() => new Date());
   const log = opts.log ?? ((err: unknown) => console.error("notifier run failed:", err));
   let running: Promise<void> | null = null;
   let again = false;
-  let timer: ReturnType<typeof setInterval> | undefined;
+  const timers = opts.timers ?? {
+    set: (fn: () => void, ms: number) => setTimeout(fn, ms).unref(),
+    clear: (h: unknown) => clearTimeout(h as ReturnType<typeof setTimeout>),
+  };
+  let timer: unknown;
+  let started = false;
+  let stopped = false;
+  const safeLog = (err: unknown) => {
+    try {
+      log(err);
+    } catch {
+      // a failing logger must not break the loop
+    }
+  };
+
+  /** One timer at most, set for the next due row; none when nothing waits. A failed run retries after a minute. */
+  const schedule = async (failed: boolean) => {
+    if (timer !== undefined) timers.clear(timer);
+    timer = undefined;
+    let wait: number | null = ERROR_RETRY_MS;
+    if (!failed) {
+      try {
+        const { at } = (await opts.db.query<{ at: Date | null }>(NEXT_WAKE_SQL)).rows[0]!;
+        wait = at ? Math.max(MIN_WAKE_MS, new Date(at).getTime() - now().getTime()) : null;
+      } catch (err) {
+        safeLog(err);
+      }
+    }
+    if (wait !== null && !stopped) timer = timers.set(kick, wait);
+  };
 
   // Single-flight: `running` is cleared in the same synchronous step as the last `again` check,
   // so a kick can never land between them and be lost.
   const loop = async () => {
     do {
       again = false;
+      let failed = false;
       try {
         await processOutbox(opts.db, opts.send, { now: now(), dailyCap: opts.dailyCap });
       } catch (err) {
-        try {
-          log(err);
-        } catch {
-          // a failing logger must not break the loop
-        }
+        failed = true;
+        safeLog(err);
       }
+      await schedule(failed);
     } while (again);
     running = null;
   };
@@ -221,17 +261,18 @@ export function createNotifier(opts: {
 
   return {
     kick,
-    /** Runs once now, then every `intervalMs`. */
+    /** Runs once now (catching rows left over from before a restart); later runs come from kicks and the wake-up timer. */
     start() {
-      if (timer) return;
-      timer = setInterval(kick, opts.intervalMs ?? DEFAULT_INTERVAL_MS);
-      timer.unref?.();
+      if (started) return;
+      started = true;
       kick();
     },
+    /** Waits for the running batch, then drops the wake-up timer; later kicks still run but set no timer. */
     async stop() {
-      clearInterval(timer);
-      timer = undefined;
       await running;
+      stopped = true;
+      if (timer !== undefined) timers.clear(timer);
+      timer = undefined;
     },
   };
 }
