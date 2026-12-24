@@ -3,7 +3,7 @@ import { cors } from "./cors.ts";
 import type { SupabaseAuth } from "./auth.ts";
 import type { Db } from "./db.ts";
 import { errorHandler, notFound } from "./errors.ts";
-import { reqLog, requestLogging, silentLogger, type Logger } from "./log.ts";
+import { reqLog, requestLogging, type Logger } from "./log.ts";
 import { rateLimit, type RateLimitOptions } from "./rateLimit.ts";
 import { adminRoutes } from "./routes/admin.ts";
 import { publicRoutes } from "./routes/public.ts";
@@ -23,8 +23,8 @@ export type AppOptions = {
   notifier?: { kick(): void };
   /** Notification settings, for the admin summary. */
   notify?: { enabled: boolean; dailyCap: number };
-  /** Structured logger (access lines, errors). Omitted: silent, which keeps tests quiet. */
-  logger?: Logger;
+  /** Structured logger (access lines, errors). Required, so the server cannot forget it; tests pass silentLogger. */
+  logger: Logger;
 };
 
 export function createApp({
@@ -37,7 +37,7 @@ export function createApp({
   corsOrigins = [],
   notifier,
   notify,
-  logger = silentLogger,
+  logger,
 }: AppOptions) {
   const app = express();
   app.disable("x-powered-by");
@@ -59,8 +59,10 @@ export function createApp({
       res.status(503).json({ ok: false, db: "down" });
     }
   });
-  app.use(publicRoutes(db, now, rateLimit(limits ?? { windowMs: 60_000, max: 10 }), notifier));
-  app.use("/admin", adminRoutes(db, jwtSecret, now, supabase, notify));
+  // One limiter each: failed logins must not use up a visitor's booking attempts.
+  const limiter = () => rateLimit(limits ?? { windowMs: 60_000, max: 10 });
+  app.use(publicRoutes(db, now, limiter(), notifier));
+  app.use("/admin", adminRoutes(db, jwtSecret, now, limiter(), supabase, notify));
 
   app.use(notFound);
   app.use(errorHandler);

@@ -16,7 +16,7 @@
 | **네트워크가 끊겨 같은 예약 요청을 다시 보냄** | `Idempotency-Key` 헤더가 같으면 새로 만들지 않고 처음 응답을 그대로 돌려줍니다(`Idempotent-Replayed: true`). 같은 키로 **다른 내용**을 보내면 422로 거절합니다(요청 본문의 SHA-256 비교). | [`routes/public.ts`](src/routes/public.ts) |
 | **취소된 시간이 계속 막힘** | 유니크 인덱스가 `status = 'confirmed'`인 행에만 걸려 있어서, 취소하면 같은 시간을 다시 예약할 수 있습니다. 취소는 여러 번 호출해도 결과가 같습니다. | [`routes/admin.ts`](src/routes/admin.ts) |
 | **관리자 로그인으로 이메일 존재 여부를 알아냄** | 없는 이메일과 틀린 비밀번호에 같은 응답을 주고, 없는 이메일일 때도 bcrypt 비교를 한 번 해서 응답 시간 차이를 줄였습니다. | [`auth.ts`](src/auth.ts) |
-| **예약 요청 남용** | IP별 고정 윈도 요청 제한(기본 1분 10회, 429 + `Retry-After`). 메모리 저장이라 인스턴스가 여러 대면 Redis 같은 공용 저장소가 필요합니다. | [`rateLimit.ts`](src/rateLimit.ts) |
+| **예약 요청 남용 · 관리자 비밀번호 대입** | 예약과 관리자 로그인에 각각 IP별 고정 윈도 요청 제한(기본 1분 10회, 429 + `Retry-After`). 메모리 저장이라 인스턴스가 여러 대면 Redis 같은 공용 저장소가 필요합니다. | [`rateLimit.ts`](src/rateLimit.ts) |
 | **에러 응답으로 내부 정보 노출** | 모든 에러를 `{ error: { code, message, details? } }` 한 형식으로 내보내고, 예상하지 못한 에러는 로그에만 남기고 클라이언트에는 일반 메시지만 줍니다. | [`errors.ts`](src/errors.ts) |
 | **다른 사이트가 브라우저로 예약 API를 호출** | `CORS_ORIGINS`에 적은 사이트에만 CORS 헤더를 줍니다(와일드카드 금지, 형식이 틀리면 서버가 시작하지 않음). `Authorization`은 허용 헤더에서 빼서, 관리자 API는 브라우저에서 다른 사이트를 거쳐 호출할 수 없습니다. | [`cors.ts`](src/cors.ts) |
 | **관리자 목록이 데이터가 많아지면 느려짐** | `OFFSET` 대신 마지막 `id`를 커서로 쓰는 **키셋 페이지네이션**과 `(status, id desc)` 인덱스. | [`routes/admin.ts`](src/routes/admin.ts) |
@@ -61,12 +61,14 @@ Idempotency-Key: 7f9c2a40-...
 
 | 코드 | 상태 | 의미 |
 | --- | --- | --- |
-| `VALIDATION_FAILED` | 400 | 요청 값 오류. `details`에 필드별 사유 |
+| `VALIDATION_FAILED` | 400 | 요청 값 오류. 필드별 사유가 있으면 `details`에 담음 |
 | `INVALID_JSON` · `INVALID_CURSOR` | 400 | 본문 JSON · 커서 형식 오류 |
+| `BAD_REQUEST` | 400 등 4xx | 주소 · 본문 인코딩처럼 그 밖의 잘못된 요청 |
 | `UNAUTHORIZED` · `INVALID_CREDENTIALS` | 401 | 토큰 없음/만료 · 로그인 실패 |
 | `FORBIDDEN` | 403 | 유효한 Supabase 토큰이지만 `app_role`이 없음 |
 | `SLOT_NOT_FOUND` · `BOOKING_NOT_FOUND` · `NOT_FOUND` | 404 | 없는 시간 · 예약 · 경로 |
 | `SLOT_TAKEN` · `SLOT_HAS_BOOKING` | 409 | 이미 예약된 시간 · 예약 기록이 있어 삭제할 수 없는 시간 |
+| `PAYLOAD_TOO_LARGE` | 413 | 본문이 10 KB를 넘음 |
 | `SLOT_IN_PAST` · `IDEMPOTENCY_KEY_REUSED` | 422 | 지난 시간 · 같은 키에 다른 요청 |
 | `TOO_MANY_REQUESTS` · `DEMO_QUOTA` | 429 | 요청 제한 초과 · 데모 계정의 시간 추가 한도(20개) 초과 |
 
@@ -158,7 +160,7 @@ erDiagram
 | 서버 | Node.js 24, Express 5 (async 에러 자동 전달), TypeScript (strict) |
 | DB | PostgreSQL (`pg`), 로컬 · 테스트는 [PGlite](https://pglite.dev) (WASM으로 프로세스 안에서 도는 실제 Postgres) |
 | 검증 · 인증 | Zod 4, jose (JWT), bcryptjs |
-| 테스트 | Vitest + Supertest — HTTP 요청부터 DB까지 실제로 거치는 테스트 117개 |
+| 테스트 | Vitest + Supertest — HTTP 요청부터 DB까지 실제로 거치는 테스트 139개 |
 | CI | GitHub Actions — 같은 테스트를 PGlite와 **PostgreSQL 17 서버**에서 각각 실행 |
 
 ## 로컬 실행
@@ -198,7 +200,7 @@ npm run dev                     # http://localhost:3000
 | API `GET /health/ready` | 1시간 | DB까지 응답하는지 확인. 실패하면 메일 알림 |
 | jayeon-platform 메인 | 5분 | 예약 화면이 있는 사이트 확인 |
 
-- **무료 한도 계산**: 서버를 24시간 깨워 두면 Render는 한 달 약 744시간으로 무료 750시간 안에 들어갑니다(이 계정의 무료 서비스가 이것 하나일 때). Neon은 쉬는 동안 잠들어야 무료 한도(월 100 CU-시간) 안에 들어가므로, `/health`는 DB를 조회하지 않고 알림 처리도 기다리는 알림이 있을 때만 DB를 봅니다(위 "새 예약 알림").
+- **무료 한도 계산**: 서버를 24시간 깨워 두면 Render는 한 달 약 744시간으로 무료 750시간 안에 들어갑니다. 750시간은 같은 워크스페이스의 무료 서비스가 함께 쓰므로, 다른 무료 서비스(sitequote-api · sitequote-billing)까지 항상 깨워 두면 한도를 넘습니다. Neon은 쉬는 동안 잠들어야 무료 한도(월 100 CU-시간) 안에 들어가므로, `/health`는 DB를 조회하지 않고 알림 처리도 기다리는 알림이 있을 때만 DB를 봅니다(위 "새 예약 알림").
 - 1시간마다 도는 `/health/ready`는 Neon을 하루 24번, 몇 분씩만 깨웁니다.
 
 ### 공개 데모 운영 ([`demo.yml`](.github/workflows/demo.yml))

@@ -3,6 +3,7 @@ import request from "supertest";
 import { afterAll, beforeAll, beforeEach } from "vitest";
 import { createApp, type AppOptions } from "../src/app.ts";
 import { createAdmin, type SupabaseAuth } from "../src/auth.ts";
+import { silentLogger } from "../src/log.ts";
 import { migrate, openDb, resetDb, type Db } from "../src/db.ts";
 
 export const NOW = new Date("2026-12-10T00:00:00Z");
@@ -20,7 +21,7 @@ export function useTestApp(options: Partial<AppOptions> = {}) {
   beforeEach(async () => {
     await resetDb(ctx.db);
     await createAdmin(ctx.db, ADMIN.email, ADMIN.password);
-    ctx.app = createApp({ db: ctx.db, jwtSecret: JWT_SECRET, now: () => NOW, ...options });
+    ctx.app = createApp({ db: ctx.db, jwtSecret: JWT_SECRET, now: () => NOW, logger: silentLogger, ...options });
   });
   afterAll(async () => {
     await ctx.db.close();
