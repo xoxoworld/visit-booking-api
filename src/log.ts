@@ -55,7 +55,7 @@ export function jsonLogger(
   };
 }
 
-/** Drops everything: the default for createApp, so tests stay quiet unless they pass a logger. */
+/** Drops everything: what tests pass to createApp to stay quiet. */
 export const silentLogger: Logger = {
   info: () => {},
   warn: () => {},
@@ -68,7 +68,7 @@ const REQUEST_ID = /^[A-Za-z0-9._-]{1,64}$/;
 /**
  * Gives each request an id (kept from X-Request-Id when well formed, so jayeon-platform can pass its own),
  * echoes it in the response, puts a child logger on res.locals.log, and writes one access line per request.
- * Health checks are not logged: the keep-alive job calls them every 10 minutes.
+ * Health checks are not logged: UptimeRobot calls them every 5 minutes and every hour.
  */
 export function requestLogging(logger: Logger): RequestHandler {
   return (req, res, next) => {

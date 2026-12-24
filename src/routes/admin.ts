@@ -1,9 +1,9 @@
-import { Router, type Response } from "express";
+import { Router, type RequestHandler, type Response } from "express";
 import { z } from "zod";
 import { actorOf, login, requireAdmin, type SupabaseAuth } from "../auth.ts";
 import { toAdminBooking, type AdminBookingRow } from "../bookings.ts";
 import type { Db } from "../db.ts";
-import { HttpError } from "../errors.ts";
+import { HttpError, pgCode } from "../errors.ts";
 import { kstDay } from "../notify/outbox.ts";
 import { parse } from "../validate.ts";
 
@@ -52,12 +52,13 @@ export function adminRoutes(
   db: Db,
   jwtSecret: string,
   now: () => Date,
+  loginLimiter: RequestHandler,
   supabase?: SupabaseAuth,
   notify: { enabled: boolean; dailyCap: number } = { enabled: false, dailyCap: DEFAULT_DAILY_CAP },
 ) {
   const router = Router();
 
-  router.post("/login", async (req, res) => {
+  router.post("/login", loginLimiter, async (req, res) => {
     const { email, password } = parse(loginBody, req.body);
     res.json({ token: await login(db, jwtSecret, email, password) });
   });
@@ -152,17 +153,21 @@ export function adminRoutes(
   router.delete("/slots/:id", async (req, res) => {
     const id = parse(z.coerce.number().int().positive(), req.params.id);
     const demo = actorOf(res).role === "demo";
+    const hasBooking = () => new HttpError(409, "SLOT_HAS_BOOKING", "예약 기록이 있는 시간은 삭제할 수 없습니다.");
     const deleted = await db.query(
       `delete from slots s
         where s.id = $1 and ($2::boolean = false or s.source = 'demo')
           and not exists (select 1 from bookings where slot_id = s.id)
         returning s.id`,
       [id, demo],
-    );
+    ).catch((err) => {
+      // A booking was committed while the delete waited for it.
+      throw pgCode(err) === "23503" ? hasBooking() : err;
+    });
     if (deleted.rows.length > 0) return void res.status(204).end();
     const slot = (await db.query<{ source: string }>("select source from slots where id = $1", [id])).rows[0];
     if (!slot || (demo && slot.source !== "demo")) throw new HttpError(404, "SLOT_NOT_FOUND", "없는 시간입니다.");
-    throw new HttpError(409, "SLOT_HAS_BOOKING", "예약 기록이 있는 시간은 삭제할 수 없습니다.");
+    throw hasBooking();
   });
 
   // demo sees and cancels only seed bookings; everyone else sees all.

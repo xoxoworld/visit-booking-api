@@ -91,6 +91,8 @@ export function publicRoutes(db: Db, now: () => Date, bookingLimiter: RequestHan
       res.status(201).json(toBooking(rows[0]!));
       notifier?.kick();
     } catch (err) {
+      // An admin deleted the slot after the check above.
+      if (pgCode(err) === "23503") throw new HttpError(404, "SLOT_NOT_FOUND", "없는 예약 시간입니다.");
       if (pgCode(err) !== "23505") throw err;
       // Two requests with the same key raced: the loser replays the winner.
       if (await replay()) return;

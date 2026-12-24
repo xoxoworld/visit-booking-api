@@ -8,7 +8,10 @@ import { createNotifier } from "./notify/outbox.ts";
 
 const config = loadConfig();
 const logger = jsonLogger();
-const db = await openDb(config.databaseUrl, config.dataDir);
+const db = await openDb(config.databaseUrl, config.dataDir, (err) =>
+  // Not the whole error: pg attaches its client (host, user, cancel key) to it.
+  logger.error("idle database connection lost", { message: err.message, code: (err as { code?: string }).code }),
+);
 await migrate(db);
 
 const { jwtSecret, trustProxy, corsOrigins, supabaseUrl, notify } = config;
@@ -28,6 +31,7 @@ const app = createApp({
   corsOrigins,
   notifier,
   notify: { enabled: !!notify, dailyCap: notify?.dailyCap ?? 50 },
+  logger,
 });
 const server = app.listen(config.port, () => {
   logger.info("listening", { port: config.port, db: config.databaseUrl ? "postgres" : "pglite" });

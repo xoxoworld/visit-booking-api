@@ -62,7 +62,7 @@ describe("access log", () => {
     expect(mem.entries.find((e) => e.msg === "request")).toMatchObject({ level: "warn", status: 404 });
   });
 
-  it("does not log health checks (the keep-alive job calls them every 10 minutes)", async () => {
+  it("does not log health checks (monitoring calls them all day)", async () => {
     mem.entries.length = 0;
     await t.api().get("/health").expect(200);
     await t.api().get("/health/ready").expect(200);

@@ -1,4 +1,4 @@
-import { readdirSync, readFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { PGlite } from "@electric-sql/pglite";
@@ -13,10 +13,14 @@ export type Db = {
 
 const MIGRATIONS_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "migrations");
 
-/** Real Postgres when a connection string is given, otherwise embedded PGlite (in memory, or in `dataDir`). */
-export async function openDb(url?: string, dataDir?: string): Promise<Db> {
+/**
+ * Real Postgres when a connection string is given, otherwise embedded PGlite (in memory, or in `dataDir`).
+ * `onIdleError`: a pooled connection the server dropped while idle; the pool opens a new one.
+ */
+export async function openDb(url?: string, dataDir?: string, onIdleError: (err: Error) => void = () => {}): Promise<Db> {
   if (url) {
     const pool = new pg.Pool({ connectionString: url });
+    pool.on("error", onIdleError); // without a listener, Neon going to sleep would crash the process
     return {
       query: async (sql, params) => ({ rows: (await pool.query(sql, params)).rows }),
       exec: async (sql) => {
@@ -25,6 +29,7 @@ export async function openDb(url?: string, dataDir?: string): Promise<Db> {
       close: () => pool.end(),
     };
   }
+  if (dataDir) mkdirSync(dataDir, { recursive: true }); // PGlite does not create parent folders
   const lite = await PGlite.create(dataDir);
   return {
     query: async <T>(sql: string, params?: unknown[]) => ({ rows: (await lite.query<T>(sql, params)).rows }),

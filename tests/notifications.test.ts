@@ -2,6 +2,7 @@ import express from "express";
 import request from "supertest";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createApp } from "../src/app.ts";
+import { silentLogger } from "../src/log.ts";
 import { loadConfig } from "../src/config.ts";
 import { createNotifier } from "../src/notify/outbox.ts";
 import type { SendResult } from "../src/notify/mail.ts";
@@ -67,6 +68,7 @@ describe("wiring", () => {
         db: t.db,
         jwtSecret: JWT_SECRET,
         now: () => NOW,
+        logger: silentLogger,
         notifier: { kick: () => sentAtKick.push(res_!.headersSent) },
       }),
     );
@@ -108,7 +110,7 @@ describe("wiring", () => {
         dailyCap: 50,
       });
       notifier.start();
-      const app = createApp({ db: t.db, jwtSecret: JWT_SECRET, now: () => NOW, notifier });
+      const app = createApp({ db: t.db, jwtSecret: JWT_SECRET, now: () => NOW, logger: silentLogger, notifier });
       const slotId = await t.addSlot(24);
       await request(app).post("/bookings").send(booking(slotId)).expect(201);
       // The send really started for this booking, and it is still hanging although the 201 is out.
